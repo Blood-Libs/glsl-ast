@@ -1,0 +1,791 @@
+/// Complete typed flat-arena GLSL 4.50 / 4.60 AST modeled for 1-to-1 structural parity
+/// with Khronos GLSL 4.50/4.60 and `phaazon/glsl` (`glsl 7.0.0`).
+///
+/// Every AST node stored in `TranslationUnit` arenas is `@derive(Copy, Eq, Show)` and uses
+/// zero-copy `Span` offsets into `TranslationUnit.source` plus contiguous `IdRange` slices
+/// into flat arenas — eliminating per-node `String`/`Box`/`Vec` heap allocations.
+namespace glsl_ast
+
+// ---------------------------------------------------------------------------
+// Compact Arena Identifiers & Ranges (all `Copy`, <= 8 bytes)
+// ---------------------------------------------------------------------------
+
+/// Contiguous slice `[start, start + len)` inside a flat arena `Vec`.
+@derive(Copy, Eq, Show)
+pub struct IdRange {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// Construct an `IdRange`.
+@inline
+pub fn IdRange.new(start: u32, len: u32) -> IdRange {
+    IdRange { start, len }
+}
+
+/// Empty `IdRange`.
+@inline
+pub fn IdRange.empty() -> IdRange {
+    IdRange { start: 0u32, len: 0u32 }
+}
+
+/// Whether this range has zero elements.
+@inline
+pub fn IdRange.is_empty(r: IdRange) -> bool {
+    r.len == 0u32
+}
+
+/// Index into `TranslationUnit.exprs`.
+@derive(Copy, Eq, Show)
+pub struct ExprId {
+    pub idx: u32,
+}
+
+/// Index into `TranslationUnit.stmts`.
+@derive(Copy, Eq, Show)
+pub struct StmtId {
+    pub idx: u32,
+}
+
+/// Index into `TranslationUnit.decls`.
+@derive(Copy, Eq, Show)
+pub struct DeclId {
+    pub idx: u32,
+}
+
+/// Index into `TranslationUnit.inits`.
+@derive(Copy, Eq, Show)
+pub struct InitId {
+    pub idx: u32,
+}
+
+/// Index into `TranslationUnit.structs`.
+@derive(Copy, Eq, Show)
+pub struct StructId {
+    pub idx: u32,
+}
+
+/// Index into `TranslationUnit.type_specs`.
+@derive(Copy, Eq, Show)
+pub struct TypeSpecId {
+    pub idx: u32,
+}
+
+/// Index into `TranslationUnit.blocks`.
+@derive(Copy, Eq, Show)
+pub struct BlockId {
+    pub idx: u32,
+}
+
+/// Index into `TranslationUnit.func_protos`.
+@derive(Copy, Eq, Show)
+pub struct FuncProtoId {
+    pub idx: u32,
+}
+
+/// Index into `TranslationUnit.func_defs`.
+@derive(Copy, Eq, Show)
+pub struct FuncDefId {
+    pub idx: u32,
+}
+
+/// Index into `TranslationUnit.init_decl_lists`.
+@derive(Copy, Eq, Show)
+pub struct InitDeclListId {
+    pub idx: u32,
+}
+
+/// Index into `TranslationUnit.for_rests`.
+@derive(Copy, Eq, Show)
+pub struct ForRestId {
+    pub idx: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Operators
+// ---------------------------------------------------------------------------
+
+/// GLSL prefix unary operator.
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Inc,
+    Dec,
+    Add,
+    Minus,
+    Not,
+    Complement,
+}
+
+/// Canonical GLSL spelling for `UnaryOp`.
+pub fn UnaryOp.as_str(op: UnaryOp) -> str {
+    match op {
+        .Inc => "++",
+        .Dec => "--",
+        .Add => "+",
+        .Minus => "-",
+        .Not => "!",
+        .Complement => "~",
+    }
+}
+
+/// GLSL binary operator.
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Or,
+    Xor,
+    And,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Equal,
+    NonEqual,
+    Lt,
+    Gt,
+    Lte,
+    Gte,
+    LShift,
+    RShift,
+    Add,
+    Sub,
+    Mult,
+    Div,
+    Mod,
+}
+
+/// Canonical GLSL spelling for `BinaryOp`.
+pub fn BinaryOp.as_str(op: BinaryOp) -> str {
+    match op {
+        .Or => "||",
+        .Xor => "^^",
+        .And => "&&",
+        .BitOr => "|",
+        .BitXor => "^",
+        .BitAnd => "&",
+        .Equal => "==",
+        .NonEqual => "!=",
+        .Lt => "<",
+        .Gt => ">",
+        .Lte => "<=",
+        .Gte => ">=",
+        .LShift => "<<",
+        .RShift => ">>",
+        .Add => "+",
+        .Sub => "-",
+        .Mult => "*",
+        .Div => "/",
+        .Mod => "%",
+    }
+}
+
+/// GLSL assignment operator.
+@derive(Copy, Eq, Show)
+pub enum AssignmentOp {
+    Equal,
+    Mult,
+    Div,
+    Mod,
+    Add,
+    Sub,
+    LShift,
+    RShift,
+    And,
+    Xor,
+    Or,
+}
+
+/// Canonical GLSL spelling for `AssignmentOp`.
+pub fn AssignmentOp.as_str(op: AssignmentOp) -> str {
+    match op {
+        .Equal => "=",
+        .Mult => "*=",
+        .Div => "/=",
+        .Mod => "%=",
+        .Add => "+=",
+        .Sub => "-=",
+        .LShift => "<<=",
+        .RShift => ">>=",
+        .And => "&=",
+        .Xor => "^=",
+        .Or => "|=",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Qualifiers & Types
+// ---------------------------------------------------------------------------
+
+/// Precision qualifier (`highp`, `mediump`, `lowp`).
+@derive(Copy, Eq, Show)
+pub enum PrecisionQualifier {
+    High,
+    Medium,
+    Low,
+}
+
+/// Interpolation qualifier (`smooth`, `flat`, `noperspective`).
+@derive(Copy, Eq, Show)
+pub enum InterpolationQualifier {
+    Smooth,
+    Flat,
+    NoPerspective,
+}
+
+/// Storage qualifier (`const`, `in`, `out`, `uniform`, `buffer`, `subroutine(...)`, ...).
+@derive(Copy, Eq, Show)
+pub enum StorageQualifier {
+    Const,
+    InOut,
+    In,
+    Out,
+    Centroid,
+    Patch,
+    Sample,
+    Uniform,
+    Attribute,
+    Varying,
+    Buffer,
+    Shared,
+    Coherent,
+    Volatile,
+    Restrict,
+    ReadOnly,
+    WriteOnly,
+    /// `subroutine` or `subroutine(TypeA, TypeB)` — range into `ident_lists`.
+    Subroutine(IdRange),
+}
+
+/// Single entry inside `layout(...)`.
+@derive(Copy, Eq, Show)
+pub enum LayoutQualifierSpec {
+    Identifier { name: Span, expr: Option<ExprId> },
+    Shared,
+}
+
+/// Single type qualifier specifier.
+@derive(Copy, Eq, Show)
+pub enum TypeQualifierSpec {
+    Storage(StorageQualifier),
+    /// Range into `layout_specs` (non-empty).
+    Layout(IdRange),
+    Precision(PrecisionQualifier),
+    Interpolation(InterpolationQualifier),
+    Invariant,
+    Precise,
+}
+
+/// Single array dimension: `[]` (`Unsized`) or `[expr]` (`ExplicitlySized`).
+@derive(Copy, Eq, Show)
+pub enum ArrayDim {
+    Unsized,
+    ExplicitlySized(ExprId),
+}
+
+/// Non-array type specifier (`BuiltinType`, `struct`, or user-defined `TypeName`).
+@derive(Copy, Eq, Show)
+pub enum TypeSpecNonArray {
+    Builtin(BuiltinType),
+    Struct(StructId),
+    TypeName(Span),
+}
+
+/// Type specifier with optional array dimensions (`array_spec` ranges into `array_dims`).
+@derive(Copy, Eq, Show)
+pub struct TypeSpec {
+    pub ty: TypeSpecNonArray,
+    pub array_spec: Option<IdRange>,
+}
+
+/// Optional type qualifiers (`qual_specs` range) + `TypeSpecId`.
+@derive(Copy, Eq, Show)
+pub struct FullySpecifiedType {
+    pub qualifier: Option<IdRange>,
+    pub ty: TypeSpecId,
+}
+
+/// Identifier with optional array dimensions (`array_spec` ranges into `array_dims`).
+@derive(Copy, Eq, Show)
+pub struct ArrayedIdent {
+    pub ident: Span,
+    pub array_spec: Option<IdRange>,
+}
+
+/// Field inside a `struct` or interface `Block` (`idents` ranges into `arrayed_idents`).
+@derive(Copy, Eq, Show)
+pub struct StructField {
+    pub qualifier: Option<IdRange>,
+    pub ty: TypeSpecId,
+    pub idents: IdRange,
+}
+
+/// Struct definition `struct [Name] { fields... }`.
+@derive(Copy, Eq, Show)
+pub struct StructSpec {
+    pub name: Option<Span>,
+    /// Non-empty range into `struct_fields`.
+    pub fields: IdRange,
+}
+
+/// Interface block (`uniform`/`buffer`/`in`/`out` block with fields and optional instance name).
+@derive(Copy, Eq, Show)
+pub struct Block {
+    /// Non-empty range into `qual_specs`.
+    pub qualifier: IdRange,
+    pub name: Span,
+    /// Non-empty range into `struct_fields`.
+    pub fields: IdRange,
+    pub ident: Option<ArrayedIdent>,
+}
+
+// ---------------------------------------------------------------------------
+// Functions & Declarations
+// ---------------------------------------------------------------------------
+
+/// Function parameter declaration (named or unnamed).
+@derive(Copy, Eq, Show)
+pub enum FuncParam {
+    Named {
+        qualifier: Option<IdRange>,
+        ty: TypeSpecId,
+        ident: ArrayedIdent,
+    },
+    Unnamed {
+        qualifier: Option<IdRange>,
+        ty: TypeSpecId,
+    },
+}
+
+/// Function prototype `ret_ty name(params...)`.
+@derive(Copy, Eq, Show)
+pub struct FuncProto {
+    pub ty: FullySpecifiedType,
+    pub name: Span,
+    /// Range into `func_params`.
+    pub params: IdRange,
+}
+
+/// Head declaration of an `InitDeclList`.
+@derive(Copy, Eq, Show)
+pub struct SingleDecl {
+    pub ty: FullySpecifiedType,
+    pub name: Option<Span>,
+    pub array_spec: Option<IdRange>,
+    pub init: Option<InitId>,
+}
+
+/// Subsequent comma-separated declarator sharing the type of `SingleDecl`.
+@derive(Copy, Eq, Show)
+pub struct SingleDeclNoType {
+    pub ident: ArrayedIdent,
+    pub init: Option<InitId>,
+}
+
+/// Init declarator list (`head` + `tail` range into `single_decls_no_type`).
+@derive(Copy, Eq, Show)
+pub struct InitDeclList {
+    pub head: SingleDecl,
+    pub tail: IdRange,
+}
+
+/// Variable initializer: single assignment expression or `{ init1, init2, ... }` list.
+@derive(Copy, Eq, Show)
+pub enum Initializer {
+    Simple(ExprId),
+    /// Non-empty range into `init_lists`.
+    List(IdRange),
+}
+
+/// GLSL declaration node.
+@derive(Copy, Eq, Show)
+pub enum Declaration {
+    FunctionPrototype(FuncProtoId),
+    InitDeclaratorList(InitDeclListId),
+    Precision { qual: PrecisionQualifier, ty: TypeSpecId },
+    Block(BlockId),
+    /// Global qualifier declaration (e.g., `layout(local_size_x = 16) in;`).
+    Global { qualifier: IdRange, idents: IdRange },
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+/// Callee of a function call or type/array constructor expression.
+@derive(Copy, Eq, Show)
+pub enum FunIdentifier {
+    Identifier(Span),
+    Expr(ExprId),
+}
+
+/// GLSL expression node stored in `TranslationUnit.exprs`.
+@derive(Copy, Eq, Show)
+pub enum Expr {
+    Variable(Span),
+    IntConst(i32),
+    UIntConst(u32),
+    BoolConst(bool),
+    FloatConst(f32),
+    DoubleConst(f64),
+    Unary { op: UnaryOp, expr: ExprId },
+    Binary { op: BinaryOp, lhs: ExprId, rhs: ExprId },
+    Ternary { cond: ExprId, then_expr: ExprId, else_expr: ExprId },
+    Assignment { lhs: ExprId, op: AssignmentOp, rhs: ExprId },
+    /// Indexing `expr[dim1][dim2]...` (`array_spec` ranges into `array_dims`).
+    Bracket { expr: ExprId, array_spec: IdRange },
+    /// Function call or constructor `fun(args...)` (`args` ranges into `expr_lists`).
+    FunCall { fun: FunIdentifier, args: IdRange },
+    /// Field selection or vector swizzle `expr.field`.
+    Dot { expr: ExprId, field: Span },
+    PostInc(ExprId),
+    PostDec(ExprId),
+    Comma { lhs: ExprId, rhs: ExprId },
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+/// Condition inside `while (...)` or `for (...; cond; ...)`.
+@derive(Copy, Eq, Show)
+pub enum Condition {
+    Expr(ExprId),
+    Assignment { ty: FullySpecifiedType, ident: Span, init: InitId },
+}
+
+/// Initialization clause of a `for` loop.
+@derive(Copy, Eq, Show)
+pub enum ForInit {
+    Expression(Option<ExprId>),
+    Declaration(DeclId),
+}
+
+/// Condition + post-expression clauses of a `for` loop.
+@derive(Copy, Eq, Show)
+pub struct ForRest {
+    pub cond: Option<Condition>,
+    pub post_expr: Option<ExprId>,
+}
+
+/// `case expr:` or `default:`.
+@derive(Copy, Eq, Show)
+pub enum CaseLabel {
+    Case(ExprId),
+    Def,
+}
+
+/// Jump statement (`continue`, `break`, `return [expr]`, `discard`).
+@derive(Copy, Eq, Show)
+pub enum JumpStmt {
+    Continue,
+    Break,
+    Return(Option<ExprId>),
+    Discard,
+}
+
+/// GLSL statement node stored in `TranslationUnit.stmts`.
+@derive(Copy, Eq, Show)
+pub enum Stmt {
+    /// Compound block `{ stmt... }` (`stmt_lists` range).
+    Compound(IdRange),
+    Declaration(DeclId),
+    Expression(Option<ExprId>),
+    Selection { cond: ExprId, then_stmt: StmtId, else_stmt: Option<StmtId> },
+    /// `switch (head) { body... }` (`body` ranges into `stmt_lists`).
+    Switch { head: ExprId, body: IdRange },
+    CaseLabel(CaseLabel),
+    While { cond: Condition, body: StmtId },
+    DoWhile { body: StmtId, cond: ExprId },
+    For { init: ForInit, rest: ForRestId, body: StmtId },
+    Jump(JumpStmt),
+}
+
+// ---------------------------------------------------------------------------
+// Preprocessor Directives
+// ---------------------------------------------------------------------------
+
+/// GLSL `#version` profile annotation.
+@derive(Copy, Eq, Show)
+pub enum PpVersionProfile {
+    Core,
+    Compatibility,
+    Es,
+}
+
+/// GLSL `#extension` name (`all` or specific extension identifier).
+@derive(Copy, Eq, Show)
+pub enum PpExtName {
+    All,
+    Specific(Span),
+}
+
+/// GLSL `#extension` behavior (`require`, `enable`, `warn`, `disable`).
+@derive(Copy, Eq, Show)
+pub enum PpExtBehavior {
+    Require,
+    Enable,
+    Warn,
+    Disable,
+}
+
+/// GLSL `#include` path literal (`<abs>` or `"rel"`).
+@derive(Copy, Eq, Show)
+pub enum PpPath {
+    Absolute(Span),
+    Relative(Span),
+}
+
+/// Top-level GLSL preprocessor directive.
+@derive(Copy, Eq, Show)
+pub enum Preprocessor {
+    DefineObject { ident: Span, value: Span },
+    /// Function-like `#define ident(args...) value` (`args` ranges into `ident_lists`).
+    DefineFunc { ident: Span, args: IdRange, value: Span },
+    Else,
+    ElIf(Span),
+    EndIf,
+    Error(Span),
+    If(Span),
+    IfDef(Span),
+    IfNDef(Span),
+    Include(PpPath),
+    Line { line: u32, source_string_number: Option<u32> },
+    Pragma(Span),
+    Undef(Span),
+    Version { version: u16, profile: Option<PpVersionProfile> },
+    Extension { name: PpExtName, behavior: Option<PpExtBehavior> },
+}
+
+// ---------------------------------------------------------------------------
+// External Declarations & Translation Unit
+// ---------------------------------------------------------------------------
+
+/// Function definition (`prototype` + compound `body` range into `stmt_lists`).
+@derive(Copy, Eq, Show)
+pub struct FuncDef {
+    pub prototype: FuncProtoId,
+    pub body: IdRange,
+}
+
+/// Top-level item of a GLSL `TranslationUnit`.
+@derive(Copy, Eq, Show)
+pub enum ExternalDecl {
+    Preprocessor(Preprocessor),
+    FunctionDefinition(FuncDefId),
+    Declaration(DeclId),
+}
+
+/// Parsed GLSL 4.50 / 4.60 translation unit (shader stage) owning flat AST arenas
+/// and a single contiguous copy of the input source bytes for zero-copy `Span` lookups.
+pub struct TranslationUnit {
+    pub source: Vec<u8>,
+    pub external_decls: Vec<ExternalDecl>,
+    pub exprs: Vec<Expr>,
+    pub expr_lists: Vec<ExprId>,
+    pub stmts: Vec<Stmt>,
+    pub stmt_lists: Vec<StmtId>,
+    pub decls: Vec<Declaration>,
+    pub inits: Vec<Initializer>,
+    pub init_lists: Vec<InitId>,
+    pub structs: Vec<StructSpec>,
+    pub struct_fields: Vec<StructField>,
+    pub arrayed_idents: Vec<ArrayedIdent>,
+    pub array_dims: Vec<ArrayDim>,
+    pub type_specs: Vec<TypeSpec>,
+    pub qual_specs: Vec<TypeQualifierSpec>,
+    pub layout_specs: Vec<LayoutQualifierSpec>,
+    pub ident_lists: Vec<Span>,
+    pub blocks: Vec<Block>,
+    pub func_protos: Vec<FuncProto>,
+    pub func_params: Vec<FuncParam>,
+    pub func_defs: Vec<FuncDef>,
+    pub init_decl_lists: Vec<InitDeclList>,
+    pub single_decls_no_type: Vec<SingleDeclNoType>,
+    pub for_rests: Vec<ForRest>,
+}
+
+/// Construct a pre-sized `TranslationUnit` copying `src` once.
+pub fn TranslationUnit.with_source(src: [u8]) -> TranslationUnit {
+    let n: u64 = src.len
+    let source: Vec<u8> = Vec.with_capacity_u8(n)
+    source.push_bytes(src)
+    let est_exprs: u64 = n / 12u64 + 16u64
+    let est_stmts: u64 = n / 32u64 + 16u64
+    let est_decls: u64 = n / 64u64 + 8u64
+    TranslationUnit {
+        source: move source,
+        external_decls: Vec.with_capacity<ExternalDecl>(n / 128u64 + 8u64),
+        exprs: Vec.with_capacity<Expr>(est_exprs),
+        expr_lists: Vec.with_capacity<ExprId>(est_exprs / 2u64 + 8u64),
+        stmts: Vec.with_capacity<Stmt>(est_stmts),
+        stmt_lists: Vec.with_capacity<StmtId>(est_stmts),
+        decls: Vec.with_capacity<Declaration>(est_decls),
+        inits: Vec.with_capacity<Initializer>(est_decls),
+        init_lists: Vec.with_capacity<InitId>(8u64),
+        structs: Vec.with_capacity<StructSpec>(4u64),
+        struct_fields: Vec.with_capacity<StructField>(16u64),
+        arrayed_idents: Vec.with_capacity<ArrayedIdent>(16u64),
+        array_dims: Vec.with_capacity<ArrayDim>(16u64),
+        type_specs: Vec.with_capacity<TypeSpec>(est_decls * 2u64 + 8u64),
+        qual_specs: Vec.with_capacity<TypeQualifierSpec>(est_decls + 8u64),
+        layout_specs: Vec.with_capacity<LayoutQualifierSpec>(16u64),
+        ident_lists: Vec.with_capacity<Span>(16u64),
+        blocks: Vec.with_capacity<Block>(4u64),
+        func_protos: Vec.with_capacity<FuncProto>(8u64),
+        func_params: Vec.with_capacity<FuncParam>(16u64),
+        func_defs: Vec.with_capacity<FuncDef>(8u64),
+        init_decl_lists: Vec.with_capacity<InitDeclList>(est_decls),
+        single_decls_no_type: Vec.with_capacity<SingleDeclNoType>(8u64),
+        for_rests: Vec.with_capacity<ForRest>(8u64),
+    }
+}
+
+/// Zero-copy byte slice corresponding to `span` in `TranslationUnit.source`.
+@inline
+pub fn TranslationUnit.slice(tu: TranslationUnit, span: Span) -> [u8] {
+    let bytes: [u8] = tu.source.view_of()
+    let s: u64 = span.start.to_u64()
+    let e: u64 = span.end.to_u64()
+    if s <= e && e <= bytes.len {
+        bytes[s..e]
+    } else {
+        []
+    }
+}
+
+/// Owned UTF-8 string copy corresponding to `span` in `TranslationUnit.source`.
+pub fn TranslationUnit.text(tu: TranslationUnit, span: Span) -> str {
+    std.text.from_utf8_lossy(tu.slice(span))
+}
+
+@inline
+pub fn TranslationUnit.expr(tu: TranslationUnit, id: ExprId) -> Expr {
+    tu.exprs[id.idx.to_u64()]
+}
+
+@inline
+pub fn TranslationUnit.stmt(tu: TranslationUnit, id: StmtId) -> Stmt {
+    tu.stmts[id.idx.to_u64()]
+}
+
+@inline
+pub fn TranslationUnit.decl(tu: TranslationUnit, id: DeclId) -> Declaration {
+    tu.decls[id.idx.to_u64()]
+}
+
+@inline
+pub fn TranslationUnit.init(tu: TranslationUnit, id: InitId) -> Initializer {
+    tu.inits[id.idx.to_u64()]
+}
+
+@inline
+pub fn TranslationUnit.struct_spec(tu: TranslationUnit, id: StructId) -> StructSpec {
+    tu.structs[id.idx.to_u64()]
+}
+
+@inline
+pub fn TranslationUnit.type_spec(tu: TranslationUnit, id: TypeSpecId) -> TypeSpec {
+    tu.type_specs[id.idx.to_u64()]
+}
+
+@inline
+pub fn TranslationUnit.block(tu: TranslationUnit, id: BlockId) -> Block {
+    tu.blocks[id.idx.to_u64()]
+}
+
+@inline
+pub fn TranslationUnit.func_proto(tu: TranslationUnit, id: FuncProtoId) -> FuncProto {
+    tu.func_protos[id.idx.to_u64()]
+}
+
+@inline
+pub fn TranslationUnit.func_def(tu: TranslationUnit, id: FuncDefId) -> FuncDef {
+    tu.func_defs[id.idx.to_u64()]
+}
+
+@inline
+pub fn TranslationUnit.init_decl_list(tu: TranslationUnit, id: InitDeclListId) -> InitDeclList {
+    tu.init_decl_lists[id.idx.to_u64()]
+}
+
+@inline
+pub fn TranslationUnit.for_rest(tu: TranslationUnit, id: ForRestId) -> ForRest {
+    tu.for_rests[id.idx.to_u64()]
+}
+
+// Arena push helpers (internal)
+
+@inline
+pub fn TranslationUnit.push_expr(mut tu: TranslationUnit, e: Expr) -> ExprId {
+    let idx: u32 = tu.exprs.len().to_u32()
+    tu.exprs.push(e)
+    ExprId { idx }
+}
+
+@inline
+pub fn TranslationUnit.push_stmt(mut tu: TranslationUnit, s: Stmt) -> StmtId {
+    let idx: u32 = tu.stmts.len().to_u32()
+    tu.stmts.push(s)
+    StmtId { idx }
+}
+
+@inline
+pub fn TranslationUnit.push_decl(mut tu: TranslationUnit, d: Declaration) -> DeclId {
+    let idx: u32 = tu.decls.len().to_u32()
+    tu.decls.push(d)
+    DeclId { idx }
+}
+
+@inline
+pub fn TranslationUnit.push_init(mut tu: TranslationUnit, ini: Initializer) -> InitId {
+    let idx: u32 = tu.inits.len().to_u32()
+    tu.inits.push(ini)
+    InitId { idx }
+}
+
+@inline
+pub fn TranslationUnit.push_struct(mut tu: TranslationUnit, s: StructSpec) -> StructId {
+    let idx: u32 = tu.structs.len().to_u32()
+    tu.structs.push(s)
+    StructId { idx }
+}
+
+@inline
+pub fn TranslationUnit.push_type_spec(mut tu: TranslationUnit, ts: TypeSpec) -> TypeSpecId {
+    let idx: u32 = tu.type_specs.len().to_u32()
+    tu.type_specs.push(ts)
+    TypeSpecId { idx }
+}
+
+@inline
+pub fn TranslationUnit.push_block(mut tu: TranslationUnit, b: Block) -> BlockId {
+    let idx: u32 = tu.blocks.len().to_u32()
+    tu.blocks.push(b)
+    BlockId { idx }
+}
+
+@inline
+pub fn TranslationUnit.push_func_proto(mut tu: TranslationUnit, fp: FuncProto) -> FuncProtoId {
+    let idx: u32 = tu.func_protos.len().to_u32()
+    tu.func_protos.push(fp)
+    FuncProtoId { idx }
+}
+
+@inline
+pub fn TranslationUnit.push_func_def(mut tu: TranslationUnit, fd: FuncDef) -> FuncDefId {
+    let idx: u32 = tu.func_defs.len().to_u32()
+    tu.func_defs.push(fd)
+    FuncDefId { idx }
+}
+
+@inline
+pub fn TranslationUnit.push_init_decl_list(mut tu: TranslationUnit, idl: InitDeclList) -> InitDeclListId {
+    let idx: u32 = tu.init_decl_lists.len().to_u32()
+    tu.init_decl_lists.push(idl)
+    InitDeclListId { idx }
+}
+
+@inline
+pub fn TranslationUnit.push_for_rest(mut tu: TranslationUnit, fr: ForRest) -> ForRestId {
+    let idx: u32 = tu.for_rests.len().to_u32()
+    tu.for_rests.push(fr)
+    ForRestId { idx }
+}

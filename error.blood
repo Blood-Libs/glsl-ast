@@ -1,0 +1,113 @@
+/// Byte span and error taxonomy for GLSL 4.50 / 4.60 lexing and parsing.
+namespace glsl_ast
+
+/// Half-open byte span `[start, end)` within the input shader source.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Construct a `Span` from `u32` byte offsets.
+@inline
+pub fn Span.new(start: u32, end: u32) -> Span {
+    Span { start, end }
+}
+
+/// Construct a `Span` from `u64` byte offsets.
+@inline
+pub fn Span.from_u64(start: u64, end: u64) -> Span {
+    Span { start: start.to_u32(), end: end.to_u32() }
+}
+
+/// Empty span `[pos, pos)`.
+@inline
+pub fn Span.empty(pos: u32) -> Span {
+    Span { start: pos, end: pos }
+}
+
+/// Byte length of this span.
+@inline
+pub fn Span.len(sp: Span) -> u32 {
+    if sp.end >= sp.start { sp.end - sp.start } else { 0u32 }
+}
+
+/// Whether this span is empty.
+@inline
+pub fn Span.is_empty(sp: Span) -> bool {
+    sp.start >= sp.end
+}
+
+/// Merge two spans into the smallest covering span.
+@inline
+pub fn Span.join(sp: Span, other: Span) -> Span {
+    let s: u32 = if sp.start < other.start { sp.start } else { other.start }
+    let e: u32 = if sp.end > other.end { sp.end } else { other.end }
+    Span { start: s, end: e }
+}
+
+/// Fine-grained diagnostic category for GLSL lexical and syntactic errors.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    UnexpectedEof,
+    UnexpectedChar,
+    UnexpectedToken,
+    UnterminatedBlockComment,
+    InvalidNumber,
+    InvalidPreprocessor,
+    ExpectedIdentifier,
+    ExpectedType,
+    ExpectedExpr,
+    ExpectedStmt,
+    ExpectedDelimiter,
+    EmptyStruct,
+    EmptyBlock,
+    EmptyTranslationUnit,
+    MaxDepthExceeded,
+    SourceTooLarge,
+}
+
+/// Zero-allocation lexical error returned by `GlslTokenIter`.
+@derive(Copy, Eq, Show)
+pub struct LexError {
+    pub kind: ErrorKind,
+    pub span: Span,
+}
+
+/// Construct a `LexError` at `span`.
+@inline
+pub fn LexError.new(kind: ErrorKind, span: Span) -> LexError {
+    LexError { kind, span }
+}
+
+/// Construct a `LexError` from `u64` byte offsets.
+@inline
+pub fn LexError.at(kind: ErrorKind, start: u64, end: u64) -> LexError {
+    LexError { kind, span: Span.from_u64(start, end) }
+}
+
+/// Diagnostic error returned by the GLSL parser.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub kind: ErrorKind,
+    pub span: Span,
+    pub message: str,
+}
+
+/// Construct a `ParseError`.
+pub fn ParseError.new(kind: ErrorKind, span: Span, message: str) -> ParseError {
+    ParseError { kind, span, message: message.clone() }
+}
+
+/// Convert a `LexError` into a `ParseError`.
+pub fn ParseError.from_lex(err: LexError) -> ParseError {
+    let msg: str = match err.kind {
+        .UnterminatedBlockComment => "unterminated block comment",
+        .InvalidNumber => "invalid numeric literal",
+        .InvalidPreprocessor => "invalid preprocessor directive",
+        .UnexpectedChar => "unexpected character",
+        .SourceTooLarge => "source exceeds 32-bit span limit",
+        _ => "lexical error",
+    }
+    ParseError { kind: err.kind, span: err.span, message: msg }
+}

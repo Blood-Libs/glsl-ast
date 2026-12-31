@@ -1,0 +1,649 @@
+/// Comprehensive AST parser, Pratt precedence, printer round-trip, and error/depth tests.
+namespace glsl_ast
+
+priv fn assert_roundtrip(src: str) fails { ParseError } {
+    let tu1: TranslationUnit = parse_translation_unit_str(src)?
+    let out1: str = format_translation_unit(tu1)
+    let tu2: TranslationUnit = parse_translation_unit_str(out1)?
+    let out2: str = format_translation_unit(tu2)
+    assert out1 == out2
+    assert tu1.external_decls.len() == tu2.external_decls.len()
+}
+
+test "parse_vertex_shader_full_roundtrip" {
+    let src: str = """
+#version 450 core
+#extension GL_ARB_separate_shader_objects : enable
+
+layout(std140, binding = 0) uniform CameraUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    vec4 eyePos;
+} u_cam;
+
+layout(std430, binding = 1) readonly buffer BoneMatrices {
+    mat4 bones[];
+} u_skin;
+
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec4 a_tangent;
+layout(location = 3) in vec2 a_uv;
+layout(location = 4) in uvec4 a_joints;
+layout(location = 5) in vec4 a_weights;
+
+out VSOut {
+    vec3 worldPos;
+    vec3 worldNormal;
+    vec2 uv;
+    flat uint materialId;
+} vs_out;
+
+invariant gl_Position;
+
+mat4 computeSkinMatrix(uvec4 j, vec4 w) {
+    mat4 m = u_skin.bones[j.x] * w.x;
+    m += u_skin.bones[j.y] * w.y;
+    m += u_skin.bones[j.z] * w.z;
+    m += u_skin.bones[j.w] * w.w;
+    return m;
+}
+
+void main() {
+    mat4 skin = computeSkinMatrix(a_joints, a_weights);
+    vec4 wp = skin * vec4(a_pos, 1.0);
+    vs_out.worldPos = wp.xyz;
+    vs_out.worldNormal = normalize(mat3(skin) * a_normal);
+    vs_out.uv = a_uv;
+    vs_out.materialId = a_joints.x & 255u;
+    gl_Position = u_cam.viewProj * wp;
+}
+"""
+    let tu: TranslationUnit = parse_translation_unit_str(src)?
+    assert tu.external_decls.len() == 14u64
+    assert tu.blocks.len() == 3u64
+    assert tu.func_defs.len() == 2u64
+    assert_roundtrip(src)?
+}
+
+test "parse_fragment_pbr_ggx_shader_full_roundtrip" {
+    let src: str = """
+#version 450 core
+#define PI 3.14159265
+#define MAX_LIGHTS 8
+#define SQR(x) ((x) * (x))
+#ifdef USE_IBL
+#define IBL_STRENGTH 1.0
+#elif defined(LOW_QUALITY)
+#define IBL_STRENGTH 0.25
+#else
+#define IBL_STRENGTH 0.5
+#endif
+
+precision highp float;
+
+struct Material {
+    vec3 baseColor;
+    float metallic;
+    float roughness;
+    float ao;
+};
+
+struct PointLight {
+    vec4 posRadius;
+    vec4 colorIntensity;
+};
+
+layout(std140, binding = 2) uniform LightRig {
+    PointLight lights[MAX_LIGHTS];
+    int lightCount;
+    float exposure;
+} u_lights;
+
+layout(location = 0) in vec3 v_pos;
+layout(location = 1) in vec3 v_normal;
+layout(location = 2) in vec2 v_uv;
+layout(location = 0) out vec4 o_color;
+
+uniform sampler2D u_albedo;
+uniform sampler2D u_mr;
+
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+float distributionGGX(vec3 N, vec3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0);
+    float d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-6);
+}
+
+void main() {
+    vec4 tex = texture(u_albedo, v_uv);
+    if (tex.a < 0.05) {
+        discard;
+    }
+    vec2 mr = texture(u_mr, v_uv).bg;
+    Material mat = Material(tex.rgb, mr.x, mr.y, 1.0);
+    vec3 N = normalize(v_normal);
+    vec3 V = normalize(-v_pos);
+    vec3 F0 = mix(vec3(0.04), mat.baseColor, mat.metallic);
+    vec3 Lo = vec3(0.0);
+    for (int i = 0; i < u_lights.lightCount; ++i) {
+        vec3 Lvec = u_lights.lights[i].posRadius.xyz - v_pos;
+        float dist = length(Lvec);
+        if (dist > u_lights.lights[i].posRadius.w) {
+            continue;
+        }
+        vec3 L = Lvec / max(dist, 1e-4);
+        vec3 H = normalize(V + L);
+        float NDF = distributionGGX(N, H, mat.roughness);
+        vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+        float atten = 1.0 / (1.0 + dist * dist);
+        Lo += (mat.baseColor / PI + F * NDF) * u_lights.lights[i].colorIntensity.rgb * atten;
+    }
+    vec3 color = Lo * u_lights.exposure;
+    color = color / (color + vec3(1.0));
+    o_color = vec4(pow(color, vec3(1.0 / 2.2)), tex.a);
+}
+"""
+    let tu: TranslationUnit = parse_translation_unit_str(src)?
+    assert tu.structs.len() == 2u64
+    assert tu.blocks.len() == 1u64
+    assert tu.func_defs.len() == 3u64
+    assert_roundtrip(src)?
+}
+
+test "parse_geometry_shader_full_roundtrip" {
+    let src: str = """
+#version 450 core
+layout(triangles) in;
+layout(triangle_strip, max_vertices = 3) out;
+
+in VSData {
+    vec3 normal;
+    vec2 uv;
+} gs_in[];
+
+out GSData {
+    vec3 normal;
+    vec2 uv;
+    noperspective vec3 bary;
+} gs_out;
+
+void emitCorner(int idx, vec3 bary) {
+    gl_Position = gl_in[idx].gl_Position;
+    gs_out.normal = gs_in[idx].normal;
+    gs_out.uv = gs_in[idx].uv;
+    gs_out.bary = bary;
+    EmitVertex();
+}
+
+void main() {
+    vec3 coords[3] = vec3[3](vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0));
+    for (int i = 0; i < 3; i++) {
+        emitCorner(i, coords[i]);
+    }
+    EndPrimitive();
+}
+"""
+    let tu: TranslationUnit = parse_translation_unit_str(src)?
+    assert tu.blocks.len() == 2u64
+    assert tu.func_defs.len() == 2u64
+    assert_roundtrip(src)?
+}
+
+test "parse_compute_shader_switch_while_dowhile_and_subroutine" {
+    let src: str = """
+#version 450 core
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) coherent restrict buffer Particles {
+    vec4 posVel[];
+} buf;
+
+layout(rgba16f, binding = 1) writeonly uniform image2D outImg;
+layout(binding = 2, offset = 0) uniform atomic_uint counter;
+
+shared float tile[16][16];
+
+subroutine vec4 ShadeFn(vec2 p);
+subroutine(ShadeFn) vec4 flatShade(vec2 p) {
+    return vec4(p, 0.0, 1.0);
+}
+
+int classify(uint mode) {
+    int res = 0;
+    switch (mode) {
+        case 0u:
+        case 1u:
+            res = 10;
+            break;
+        case 2u:
+            res = 20;
+            break;
+        default:
+            res = -1;
+            break;
+    }
+    return res;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uvec2 lid = gl_LocalInvocationID.xy;
+    tile[lid.y][lid.x] = float(gid.x + gid.y);
+    barrier();
+    int k = 4;
+    float acc = 0.0;
+    while (k > 0) {
+        acc += tile[lid.y][(lid.x + uint(k)) & 15u];
+        k--;
+    }
+    int m = 0;
+    do {
+        acc *= 0.5;
+        m++;
+    } while (m < 2);
+    uint slot = atomicCounterIncrement(counter);
+    int c = classify(slot & 3u);
+    buf.posVel[slot] = vec4(acc, float(c), 0.0, 1.0);
+    imageStore(outImg, ivec2(gid), vec4(acc));
+}
+"""
+    let tu: TranslationUnit = parse_translation_unit_str(src)?
+    assert tu.blocks.len() == 1u64
+    assert tu.func_defs.len() == 3u64
+    assert_roundtrip(src)?
+}
+
+test "pratt_precedence_all_15_levels_and_associativity" {
+    // 1. Multiplicative binds tighter than additive, left-associative
+    let (tu1, e1) = parse_expr_str("a + b * c - d / e % f")?
+    assert format_expr(tu1, e1) == "a + b * c - d / e % f"
+    assert tu1.expr(e1) is .Binary { op: .Sub, .. }
+
+    // 2. Right-associated parens preserved by formatter
+    let (tu2, e2) = parse_expr_str("a - (b - c)")?
+    assert format_expr(tu2, e2) == "a - (b - c)"
+
+    // 3. Bitwise, shift, relational, equality, logical hierarchy
+    let (tu3, e3) = parse_expr_str("a || b ^^ c && d | e ^ f & g == h < i << j + k * l")?
+    assert tu3.expr(e3) is .Binary { op: .Or, .. }
+    assert format_expr(tu3, e3) == "a || b ^^ c && d | e ^ f & g == h < i << j + k * l"
+
+    // 4. Ternary right-associativity & assignment inside else branch
+    let (tu4, e4) = parse_expr_str("a ? b : c ? d : e = f")?
+    assert tu4.expr(e4) is .Ternary { .. }
+    let out4: str = format_expr(tu4, e4)
+    let (tu4b, e4b) = parse_expr_str(out4)?
+    assert format_expr(tu4b, e4b) == out4
+
+    // 5. Chained right-associative assignment
+    let (tu5, e5) = parse_expr_str("x = y += z *= 2")?
+    match tu5.expr(e5) {
+        .Assignment { op: .Equal, rhs, .. } => {
+            assert tu5.expr(rhs) is .Assignment { op: .Add, .. }
+        },
+        _ => assert false,
+    }
+
+    // 6. Comma operator
+    let (tu6, e6) = parse_expr_str("a = 1, b = 2, c = 3")?
+    assert tu6.expr(e6) is .Comma { .. }
+
+    // 7. Postfix chains: swizzle, multi-dim bracket, array constructor, method call, post-inc
+    let (tu7, e7) = parse_expr_str("(vec3(1.0, 2.0, 3.0) * .5).xyx")?
+    assert tu7.expr(e7) is .Dot { .. }
+    let (tu8, e8) = parse_expr_str("float[3](1.0, 2.0, 3.0)[1]")?
+    assert tu8.expr(e8) is .Bracket { .. }
+    let (tu9, e9) = parse_expr_str("arr.length()")?
+    assert tu9.expr(e9) is .FunCall { fun: .Expr(_), .. }
+    let (tu10, e10) = parse_expr_str("foo(void)")?
+    match tu10.expr(e10) {
+        .FunCall { args, .. } => assert args.is_empty(),
+        _ => assert false,
+    }
+}
+
+test "numeric_literal_values_and_unary_minus_parity" {
+    // Hex 0xFFFFFFFF -> -1i32 as IntConst, 0xFFFFFFFFu -> 0xFFFFFFFFu32 as UIntConst
+    let (tu1, e1) = parse_expr_str("0xFFFFFFFF")?
+    assert tu1.expr(e1) == .IntConst(-1i32)
+
+    let (tu2, e2) = parse_expr_str("0xFFFFFFFFu")?
+    assert tu2.expr(e2) == .UIntConst(0xFFFF_FFFFu32)
+
+    // Octal 0755 -> 493
+    let (tu3, e3) = parse_expr_str("0755")?
+    assert tu3.expr(e3) == .IntConst(493i32)
+
+    // Float & double exact IEEE-754 bits
+    let (tu4, e4) = parse_expr_str(".5f")?
+    assert tu4.expr(e4) == .FloatConst(0.5f32)
+
+    let (tu5, e5) = parse_expr_str("1.")?
+    assert tu5.expr(e5) == .FloatConst(1.0f32)
+
+    let (tu6, e6) = parse_expr_str("1.5lf")?
+    assert tu6.expr(e6) == .DoubleConst(1.5)
+
+    // Unary minus wraps positive literal (matches GLSL 4.50 and glsl 7.0.0)
+    let (tu7, e7) = parse_expr_str("-42")?
+    match tu7.expr(e7) {
+        .Unary { op: .Minus, expr } => assert tu7.expr(expr) == .IntConst(42i32),
+        _ => assert false,
+    }
+
+    // Double unary minus round-trips with parentheses so it never becomes `--x`
+    let (tu8, e8) = parse_expr_str("-(-x)")?
+    let f8: str = format_expr(tu8, e8)
+    assert f8 == "-(-x)"
+    let (tu8b, e8b) = parse_expr_str(f8)?
+    assert format_expr(tu8b, e8b) == "-(-x)"
+}
+
+test "nested_structs_initializer_lists_and_all_preprocessors" {
+    let src: str = """
+#version 460 compatibility
+#extension all : warn
+#include "common.glsl"
+#include <lighting/pbr.glsl>
+#line 100 3
+#pragma STDGL invariant(all)
+#define FLAG
+#undef FLAG
+;
+struct Inner {
+    vec2 a, b[2];
+};
+struct Outer {
+    Inner inner;
+    mat4 xform;
+} g_outer;
+float table[2][2] = { { 1.0, 2.0 }, { 3.0, 4.0, }, };
+void f(in float a, out vec3 b, inout int c[4], vec2);
+void main() {
+    while (int n = 1) {
+        if (n > 0)
+            if (n > 1)
+                break;
+            else
+                continue;
+    }
+    for (int i = 0, j = 10; i < j; i++, j--) {
+        ;
+    }
+}
+"""
+    assert_roundtrip(src)?
+}
+
+test "parser_error_cases_and_max_depth_guard" {
+    // Empty translation unit
+    let r1: Result<TranslationUnit, ParseError> = try parse_translation_unit_str("   /* only comment */  ")
+    assert r1 is .Err(ParseError { kind: .EmptyTranslationUnit, .. })
+
+    // Missing parentheses on if
+    let r2: Result<TranslationUnit, ParseError> = try parse_translation_unit_str("void main() { if 1 { } }")
+    assert r2 is .Err(_)
+
+    // Empty struct rejected
+    let r3: Result<TranslationUnit, ParseError> = try parse_translation_unit_str("struct Empty {};")
+    assert r3 is .Err(ParseError { kind: .EmptyStruct, .. })
+
+    // Empty interface block rejected
+    let r4: Result<TranslationUnit, ParseError> = try parse_translation_unit_str("uniform EmptyBlock {};")
+    assert r4 is .Err(ParseError { kind: .EmptyBlock, .. })
+
+    // Invalid assignment target
+    let r5: Result<(TranslationUnit, ExprId), ParseError> = try parse_expr_str("a + b = c")
+    assert r5 is .Err(_)
+
+    // Integer > 32 bits
+    let r6: Result<(TranslationUnit, ExprId), ParseError> = try parse_expr_str("0x100000000")
+    assert r6 is .Err(ParseError { kind: .InvalidNumber, .. })
+
+    // Explicit MAX_DEPTH protection on deeply nested parentheses (0 stack overflow traps)
+    let deep_expr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(400u64)
+    let i: u64 = 0u64
+    while i < 160u64 {
+        deep_expr.push_byte('(')
+        i += 1u64
+    }
+    deep_expr.push_byte('x')
+    i = 0u64
+    while i < 160u64 {
+        deep_expr.push_byte(')')
+        i += 1u64
+    }
+    let r7: Result<(TranslationUnit, ExprId), ParseError> = try parse_expr_bytes(deep_expr.view_of())
+    assert r7 is .Err(ParseError { kind: .MaxDepthExceeded, .. })
+
+    // Explicit MAX_DEPTH protection on deeply nested blocks
+    let deep_stmt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(400u64)
+    deep_stmt.push_str("void main() ")
+    i = 0u64
+    while i < 160u64 {
+        deep_stmt.push_byte('{')
+        i += 1u64
+    }
+    i = 0u64
+    while i < 160u64 {
+        deep_stmt.push_byte('}')
+        i += 1u64
+    }
+    let r8: Result<TranslationUnit, ParseError> = try parse_translation_unit(deep_stmt.view_of())
+    assert r8 is .Err(ParseError { kind: .MaxDepthExceeded, .. })
+}
+
+test "parse_tessellation_control_and_eval_shaders_roundtrip" {
+    let tcs: str = """
+#version 450 core
+layout(vertices = 3) out;
+
+in VSOut {
+    vec3 pos;
+    vec3 normal;
+} tcs_in[];
+
+out TCSOut {
+    vec3 pos;
+    vec3 normal;
+} tcs_out[];
+
+patch out vec4 patchColor;
+
+void main() {
+    tcs_out[gl_InvocationID].pos = tcs_in[gl_InvocationID].pos;
+    tcs_out[gl_InvocationID].normal = tcs_in[gl_InvocationID].normal;
+    if (gl_InvocationID == 0) {
+        gl_TessLevelInner[0] = 4.0;
+        gl_TessLevelOuter[0] = 4.0;
+        gl_TessLevelOuter[1] = 4.0;
+        gl_TessLevelOuter[2] = 4.0;
+        patchColor = vec4(1.0, 0.5, 0.25, 1.0);
+    }
+}
+"""
+    assert_roundtrip(tcs)?
+
+    let tes: str = """
+#version 450 core
+layout(triangles, equal_spacing, ccw) in;
+
+in TCSOut {
+    vec3 pos;
+    vec3 normal;
+} tes_in[];
+
+patch in vec4 patchColor;
+layout(location = 0) out vec4 o_patch;
+
+void main() {
+    vec3 p = gl_TessCoord.x * tes_in[0].pos
+           + gl_TessCoord.y * tes_in[1].pos
+           + gl_TessCoord.z * tes_in[2].pos;
+    o_patch = patchColor;
+    gl_Position = vec4(p, 1.0);
+}
+"""
+    assert_roundtrip(tes)?
+}
+
+test "parse_all_qualifiers_and_layout_shared_roundtrip" {
+    let src: str = """
+#version 450 core
+precision highp float;
+precision mediump int;
+precision lowp sampler2D;
+
+layout(shared, std140, binding = 0) uniform SharedBlock {
+    highp mat4 m;
+    mediump vec4 v;
+    lowp float s;
+} u_shared;
+
+centroid in vec2 v_uv_centroid;
+sample in vec2 v_uv_sample;
+smooth in vec3 v_smooth;
+flat in ivec2 v_flat;
+noperspective in float v_nopersp;
+precise vec4 exactVal;
+attribute vec3 legacyAttr;
+varying vec2 legacyVar;
+
+layout(std430, binding = 1) coherent volatile restrict readonly buffer ReadBuf {
+    uint items[];
+} rbuf;
+
+layout(std430, binding = 2) writeonly buffer WriteBuf {
+    uint items[];
+} wbuf;
+
+uniform isampler2DMS u_msInt;
+uniform usamplerCubeArray u_uCubeArr;
+uniform sampler2DArrayShadow u_shadowArr;
+
+void main() {
+    uint a = rbuf.items[0];
+    a *= 2u;
+    a /= 1u;
+    a %= 7u;
+    a += 3u;
+    a -= 1u;
+    a <<= 2u;
+    a >>= 1u;
+    a &= 0xFFu;
+    a ^= 0x0Fu;
+    a |= 0x10u;
+    bool ok = !false && (~0 != 0);
+    int z = ++a > 0u ? --a > 0u ? 1 : 2 : 3;
+    wbuf.items[0] = ok ? uint(z) : a;
+}
+"""
+    let tu: TranslationUnit = parse_translation_unit_str(src)?
+    let out: str = format_translation_unit(tu)
+    // Verify fixed spelling of isampler2DMS (unlike upstream transpiler typo)
+    assert out.contains("isampler2DMS")
+    assert out.contains("precision highp float;")
+    assert out.contains("layout(shared, std140, binding = 0)")
+    assert_roundtrip(src)?
+}
+
+test "parse_preprocessor_edge_cases_and_standalone_formatters" {
+    let src: str = """
+#version 450 es
+#extension GL_EXT_shader_io_blocks : require
+#extension GL_OES_standard_derivatives : disable
+#define ZERO_ARG() (0)
+#define MIX3(a, b, t) ((a) * (1.0 - (t)) + (b) * (t))
+#ifndef GUARD_H
+#define GUARD_H 1
+#endif
+#if 0
+#error unreachable
+#endif
+#line 12
+float helper(float x) {
+    return MIX3(x, 1.0, 0.5);
+}
+"""
+    let tu: TranslationUnit = parse_translation_unit_str(src)?
+    assert tu.external_decls.len() == 13u64
+    let fd: FuncDef = tu.func_def(FuncDefId { idx: 0u32 })
+    assert fd.body.len == 1u32
+    let st_str: str = format_stmt(tu, tu.stmt_lists[fd.body.start.to_u64()])
+    assert st_str == "return MIX3(x, 1.0, 0.5);\n"
+    assert_roundtrip(src)?
+
+    // Standalone declaration formatter
+    let tu_d: TranslationUnit = parse_translation_unit_str("const vec3 UP = vec3(0.0, 1.0, 0.0);")?
+    match tu_d.external_decls[0] {
+        .Declaration(did) => assert format_decl(tu_d, did) == "const vec3 UP = vec3(0.0, 1.0, 0.0);\n",
+        _ => assert false,
+    }
+}
+
+test "parse_raymarching_sdf_and_postprocess_bloom_roundtrip" {
+    let src: str = """
+#version 450 core
+#define MAX_STEPS 64
+#define MAX_DIST 120.0
+#define SURF_EPS 0.001
+
+layout(std140, binding = 0) uniform RayParams {
+    vec4 roTime;
+    vec4 resAspect;
+} u_ray;
+
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 o_rgba;
+
+float sdSphere(vec3 p, float r) {
+    return length(p) - r;
+}
+
+float sdBox(vec3 p, vec3 b) {
+    vec3 q = abs(p) - b;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+float smin(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+float mapScene(vec3 p) {
+    float s = sdSphere(p - vec3(0.0, 0.5, 0.0), 0.75);
+    float b = sdBox(p - vec3(1.2, 0.4, 0.0), vec3(0.45));
+    return smin(s, b, 0.35);
+}
+
+void main() {
+    vec2 ndc = v_uv * 2.0 - 1.0;
+    vec3 ro = u_ray.roTime.xyz;
+    vec3 rd = normalize(vec3(ndc.x * u_ray.resAspect.z, ndc.y, -1.5));
+    float t = 0.0;
+    bool hit = false;
+    for (int i = 0; i < MAX_STEPS; ++i) {
+        float d = mapScene(ro + rd * t);
+        if (d < SURF_EPS) {
+            hit = true;
+            break;
+        }
+        t += d;
+        if (t > MAX_DIST) {
+            break;
+        }
+    }
+    vec3 col = hit ? vec3(1.0 / (1.0 + t * t * 0.05)) : vec3(0.02, 0.04, 0.08);
+    o_rgba = vec4(col, 1.0);
+}
+"""
+    assert_roundtrip(src)?
+}
+

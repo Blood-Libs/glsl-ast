@@ -1,0 +1,1658 @@
+/// Recursive-descent + 15-level Pratt parser for GLSL 4.50 / 4.60 producing a flat-arena
+/// `TranslationUnit` with explicit recursion depth guard (`MAX_DEPTH = 128`) and 1-to-1
+/// structural parity with `phaazon/glsl` (`glsl 7.0.0`).
+namespace glsl_ast
+
+/// Default maximum nesting depth for expressions, statements, structs, and initializers.
+pub const MAX_DEPTH: u64 = 128u64
+
+/// Mutable parser state operating directly over `GlslTokenIter` (no intermediate `Vec<Token>`)
+/// and LIFO scratch buffers for contiguous `IdRange` arena commits.
+priv struct Parser {
+    priv pos: u64,
+    priv cur: Token,
+    priv tu: TranslationUnit,
+    priv depth: u64,
+    priv max_depth: u64,
+    priv sc_exprs: Vec<ExprId>,
+    priv sc_stmts: Vec<StmtId>,
+    priv sc_inits: Vec<InitId>,
+    priv sc_dims: Vec<ArrayDim>,
+    priv sc_quals: Vec<TypeQualifierSpec>,
+    priv sc_layouts: Vec<LayoutQualifierSpec>,
+    priv sc_fields: Vec<StructField>,
+    priv sc_arr_idents: Vec<ArrayedIdent>,
+    priv sc_idents: Vec<Span>,
+    priv sc_params: Vec<FuncParam>,
+    priv sc_tail_decls: Vec<SingleDeclNoType>,
+}
+
+// ---------------------------------------------------------------------------
+// Public Parsing Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Parse a complete GLSL 4.50 / 4.60 translation unit (shader stage) from bytes `[u8]`.
+pub fn parse_translation_unit(src: [u8]) -> TranslationUnit fails { ParseError } {
+    parse_translation_unit_with_depth(src, MAX_DEPTH)?
+}
+
+/// Parse a complete GLSL 4.50 / 4.60 translation unit from a UTF-8 `str`.
+pub fn parse_translation_unit_str(src: str) -> TranslationUnit fails { ParseError } {
+    parse_translation_unit_with_depth(src, MAX_DEPTH)?
+}
+
+/// Parse a complete GLSL 4.50 / 4.60 translation unit with a custom recursion depth limit.
+pub fn parse_translation_unit_with_depth(src: [u8], max_depth: u64) -> TranslationUnit fails { ParseError } {
+    let p: Parser = parser_new(src, max_depth)?
+    let has_any: bool = false
+    loop {
+        while p.cur.kind == .Semi {
+            p_advance(mut p)?
+        }
+        if p.cur.kind == .Eof {
+            break
+        }
+        let ext: ExternalDecl = parse_external_decl(mut p)?
+        p.tu.external_decls.push(ext)
+        has_any = true
+    }
+    if !has_any {
+        fail ParseError.new(.EmptyTranslationUnit, Span.empty(0u32), "empty translation unit")
+    }
+    p.tu
+}
+
+/// Parse a standalone GLSL expression from bytes `[u8]`.
+pub fn parse_expr_bytes(src: [u8]) -> (TranslationUnit, ExprId) fails { ParseError } {
+    let p: Parser = parser_new(src, MAX_DEPTH)?
+    if p.cur.kind == .Eof {
+        fail ParseError.new(.UnexpectedEof, p.cur.span(), "expected expression, found EOF")
+    }
+    let id: ExprId = parse_expr(mut p)?
+    if p.cur.kind != .Eof {
+        fail ParseError.new(.UnexpectedToken, p.cur.span(), "unexpected trailing token after expression")
+    }
+    (move p.tu, id)
+}
+
+/// Parse a standalone GLSL expression from a UTF-8 `str`.
+pub fn parse_expr_str(src: str) -> (TranslationUnit, ExprId) fails { ParseError } {
+    parse_expr_bytes(src)?
+}
+
+// ---------------------------------------------------------------------------
+// Parser Initialization, Cursor & Depth Management
+// ---------------------------------------------------------------------------
+
+priv fn parser_new(src: [u8], max_depth: u64) -> Parser fails { ParseError } {
+    if src.len > 0x7FFF_FFFFu64 {
+        fail ParseError.new(.SourceTooLarge, Span.empty(0u32), "source exceeds 32-bit span limit")
+    }
+    let tu: TranslationUnit = TranslationUnit.with_source(src)
+    let it: GlslTokenIter = GlslTokenIter.new(tu.source.view_of())
+    let first: Token = match it.next() catch { e => fail ParseError.from_lex(e) } {
+        .Some(t) => t,
+        .None => Token.new(.Eof, src.len.to_u32(), src.len.to_u32()),
+    }
+    Parser {
+        pos: it.pos,
+        cur: first,
+        tu: move tu,
+        depth: 0u64,
+        max_depth,
+        sc_exprs: Vec.with_capacity<ExprId>(16u64),
+        sc_stmts: Vec.with_capacity<StmtId>(32u64),
+        sc_inits: Vec.with_capacity<InitId>(8u64),
+        sc_dims: Vec.with_capacity<ArrayDim>(8u64),
+        sc_quals: Vec.with_capacity<TypeQualifierSpec>(8u64),
+        sc_layouts: Vec.with_capacity<LayoutQualifierSpec>(8u64),
+        sc_fields: Vec.with_capacity<StructField>(16u64),
+        sc_arr_idents: Vec.with_capacity<ArrayedIdent>(8u64),
+        sc_idents: Vec.with_capacity<Span>(8u64),
+        sc_params: Vec.with_capacity<FuncParam>(8u64),
+        sc_tail_decls: Vec.with_capacity<SingleDeclNoType>(8u64),
+    }
+}
+
+@inline
+priv fn p_advance(mut p: Parser) -> Token fails { ParseError } {
+    let prev: Token = p.cur
+    let bytes: [u8] = p.tu.source.view_of()
+    let it: GlslTokenIter = GlslTokenIter { src: bytes, pos: p.pos }
+    let next_tok: Token = match it.next() catch { e => fail ParseError.from_lex(e) } {
+        .Some(t) => t,
+        .None => Token.new(.Eof, bytes.len.to_u32(), bytes.len.to_u32()),
+    }
+    p.pos = it.pos
+    p.cur = next_tok
+    prev
+}
+
+/// Zero-allocation lookahead for the token immediately following `p.cur`.
+priv fn p_peek2(p: Parser) -> Token fails { ParseError } {
+    let bytes: [u8] = p.tu.source.view_of()
+    let it: GlslTokenIter = GlslTokenIter { src: bytes, pos: p.pos }
+    match it.next() catch { e => fail ParseError.from_lex(e) } {
+        .Some(t) => t,
+        .None => Token.new(.Eof, bytes.len.to_u32(), bytes.len.to_u32()),
+    }
+}
+
+@inline
+priv fn p_eat(mut p: Parser, kind: TokenKind) -> bool fails { ParseError } {
+    if p.cur.kind == kind {
+        let _ = p_advance(mut p)?
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_expect(mut p: Parser, kind: TokenKind, msg: str) -> Token fails { ParseError } {
+    if p.cur.kind != kind {
+        if p.cur.kind == .Eof {
+            fail ParseError.new(.UnexpectedEof, p.cur.span(), msg)
+        }
+        fail ParseError.new(.ExpectedDelimiter, p.cur.span(), msg)
+    }
+    p_advance(mut p)?
+}
+
+priv fn p_expect_ident(mut p: Parser) -> Span fails { ParseError } {
+    if p.cur.kind != .Ident {
+        fail ParseError.new(.ExpectedIdentifier, p.cur.span(), "expected identifier")
+    }
+    let tok: Token = p_advance(mut p)?
+    tok.span()
+}
+
+priv fn p_enter_depth(mut p: Parser) fails { ParseError } {
+    p.depth += 1u64
+    if p.depth > p.max_depth {
+        fail ParseError.new(.MaxDepthExceeded, p.cur.span(), "maximum nesting depth exceeded")
+    }
+}
+
+@inline
+priv fn p_leave_depth(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Numeric Literal Value Parsers (Bit-Exact IEEE-754 f32/f64 & 32-bit Ints)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn parse_u32_lit(src: [u8], span: Span) -> u32 fails { ParseError } {
+    let s: u64 = span.start.to_u64()
+    let e: u64 = span.end.to_u64()
+    if e <= s {
+        fail ParseError.new(.InvalidNumber, span, "empty integer literal")
+    }
+    let end: u64 = if src[e - 1u64] == 'u' || src[e - 1u64] == 'U' { e - 1u64 } else { e }
+    if end <= s {
+        fail ParseError.new(.InvalidNumber, span, "empty integer literal")
+    }
+    let acc: u64 = 0u64
+    if end - s >= 2u64 && src[s] == '0' && (src[s + 1u64] == 'x' || src[s + 1u64] == 'X') {
+        let i: u64 = s + 2u64
+        while i < end {
+            let b: u8 = src[i]
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a' + 10u8).to_u64()
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A' + 10u8).to_u64()
+            } else {
+                fail ParseError.new(.InvalidNumber, span, "invalid hex digit")
+            }
+            acc = acc * 16u64 + d
+            if acc > 0xFFFF_FFFFu64 {
+                fail ParseError.new(.InvalidNumber, span, "integer literal overflows 32 bits")
+            }
+            i += 1u64
+        }
+        return acc.to_u32()
+    }
+    if src[s] == '0' && end - s > 1u64 {
+        let i: u64 = s + 1u64
+        while i < end {
+            let b: u8 = src[i]
+            if b < '0' || b > '7' {
+                fail ParseError.new(.InvalidNumber, span, "invalid octal digit")
+            }
+            acc = acc * 8u64 + (b - '0').to_u64()
+            if acc > 0xFFFF_FFFFu64 {
+                fail ParseError.new(.InvalidNumber, span, "integer literal overflows 32 bits")
+            }
+            i += 1u64
+        }
+        return acc.to_u32()
+    }
+    let i: u64 = s
+    while i < end {
+        let b: u8 = src[i]
+        if b < '0' || b > '9' {
+            fail ParseError.new(.InvalidNumber, span, "invalid decimal digit")
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 0xFFFF_FFFFu64 {
+            fail ParseError.new(.InvalidNumber, span, "integer literal overflows 32 bits")
+        }
+        i += 1u64
+    }
+    acc.to_u32()
+}
+
+/// Normalize GLSL float spellings like `.5`, `1.`, or `1.e-3` into standard decimal syntax
+/// when needed; common forms (`1.0`, `0.5`, `1e-5`) take the zero-allocation fast path.
+priv fn needs_float_norm(core: [u8]) -> bool {
+    let n: u64 = core.len
+    if n == 0u64 {
+        return true
+    }
+    if core[0u64] == '.' || core[n - 1u64] == '.' {
+        return true
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if core[i] == '.' && (core[i + 1u64] == 'e' || core[i + 1u64] == 'E') {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn normalize_float_bytes(core: [u8]) -> std.bytes.Bytes {
+    let n: u64 = core.len
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 2u64)
+    if n > 0u64 && core[0u64] == '.' {
+        buf.push_byte('0')
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = core[i]
+        buf.push_byte(b)
+        if b == '.' {
+            if i + 1u64 >= n || core[i + 1u64] == 'e' || core[i + 1u64] == 'E' {
+                buf.push_byte('0')
+            }
+        }
+        i += 1u64
+    }
+    buf
+}
+
+priv fn parse_f32_lit(src: [u8], span: Span) -> f32 fails { ParseError } {
+    let s: u64 = span.start.to_u64()
+    let e: u64 = span.end.to_u64()
+    if e <= s {
+        fail ParseError.new(.InvalidNumber, span, "empty float literal")
+    }
+    let end: u64 = if src[e - 1u64] == 'f' || src[e - 1u64] == 'F' { e - 1u64 } else { e }
+    let core: [u8] = src[s..end]
+    if !needs_float_norm(core) {
+        return std.num.parse_f32_bytes(core) catch {
+            _ => fail ParseError.new(.InvalidNumber, span, "invalid float literal"),
+        }
+    }
+    let norm: std.bytes.Bytes = normalize_float_bytes(core)
+    std.num.parse_f32_bytes(norm.view_of()) catch {
+        _ => fail ParseError.new(.InvalidNumber, span, "invalid float literal"),
+    }
+}
+
+priv fn parse_f64_lit(src: [u8], span: Span) -> f64 fails { ParseError } {
+    let s: u64 = span.start.to_u64()
+    let e: u64 = span.end.to_u64()
+    if e <= s + 2u64 {
+        fail ParseError.new(.InvalidNumber, span, "empty double literal")
+    }
+    let end: u64 = e - 2u64 // strip 'lf' or 'LF'
+    let core: [u8] = src[s..end]
+    if !needs_float_norm(core) {
+        return std.num.parse_f64_bytes(core) catch {
+            _ => fail ParseError.new(.InvalidNumber, span, "invalid double literal"),
+        }
+    }
+    let norm: std.bytes.Bytes = normalize_float_bytes(core)
+    std.num.parse_f64_bytes(norm.view_of()) catch {
+        _ => fail ParseError.new(.InvalidNumber, span, "invalid double literal"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LIFO Scratch -> Flat Arena Commit Helpers
+// ---------------------------------------------------------------------------
+
+priv fn commit_exprs(mut p: Parser, mark: u64) -> IdRange {
+    let start: u32 = p.tu.expr_lists.len().to_u32()
+    let n: u64 = p.sc_exprs.len()
+    let i: u64 = mark
+    while i < n {
+        p.tu.expr_lists.push(p.sc_exprs[i])
+        i += 1u64
+    }
+    p.sc_exprs.truncate(mark)
+    IdRange.new(start, (n - mark).to_u32())
+}
+
+priv fn commit_stmts(mut p: Parser, mark: u64) -> IdRange {
+    let start: u32 = p.tu.stmt_lists.len().to_u32()
+    let n: u64 = p.sc_stmts.len()
+    let i: u64 = mark
+    while i < n {
+        p.tu.stmt_lists.push(p.sc_stmts[i])
+        i += 1u64
+    }
+    p.sc_stmts.truncate(mark)
+    IdRange.new(start, (n - mark).to_u32())
+}
+
+priv fn commit_inits(mut p: Parser, mark: u64) -> IdRange {
+    let start: u32 = p.tu.init_lists.len().to_u32()
+    let n: u64 = p.sc_inits.len()
+    let i: u64 = mark
+    while i < n {
+        p.tu.init_lists.push(p.sc_inits[i])
+        i += 1u64
+    }
+    p.sc_inits.truncate(mark)
+    IdRange.new(start, (n - mark).to_u32())
+}
+
+priv fn commit_dims(mut p: Parser, mark: u64) -> IdRange {
+    let start: u32 = p.tu.array_dims.len().to_u32()
+    let n: u64 = p.sc_dims.len()
+    let i: u64 = mark
+    while i < n {
+        p.tu.array_dims.push(p.sc_dims[i])
+        i += 1u64
+    }
+    p.sc_dims.truncate(mark)
+    IdRange.new(start, (n - mark).to_u32())
+}
+
+priv fn commit_quals(mut p: Parser, mark: u64) -> IdRange {
+    let start: u32 = p.tu.qual_specs.len().to_u32()
+    let n: u64 = p.sc_quals.len()
+    let i: u64 = mark
+    while i < n {
+        p.tu.qual_specs.push(p.sc_quals[i])
+        i += 1u64
+    }
+    p.sc_quals.truncate(mark)
+    IdRange.new(start, (n - mark).to_u32())
+}
+
+priv fn commit_layouts(mut p: Parser, mark: u64) -> IdRange {
+    let start: u32 = p.tu.layout_specs.len().to_u32()
+    let n: u64 = p.sc_layouts.len()
+    let i: u64 = mark
+    while i < n {
+        p.tu.layout_specs.push(p.sc_layouts[i])
+        i += 1u64
+    }
+    p.sc_layouts.truncate(mark)
+    IdRange.new(start, (n - mark).to_u32())
+}
+
+priv fn commit_fields(mut p: Parser, mark: u64) -> IdRange {
+    let start: u32 = p.tu.struct_fields.len().to_u32()
+    let n: u64 = p.sc_fields.len()
+    let i: u64 = mark
+    while i < n {
+        p.tu.struct_fields.push(p.sc_fields[i])
+        i += 1u64
+    }
+    p.sc_fields.truncate(mark)
+    IdRange.new(start, (n - mark).to_u32())
+}
+
+priv fn commit_arr_idents(mut p: Parser, mark: u64) -> IdRange {
+    let start: u32 = p.tu.arrayed_idents.len().to_u32()
+    let n: u64 = p.sc_arr_idents.len()
+    let i: u64 = mark
+    while i < n {
+        p.tu.arrayed_idents.push(p.sc_arr_idents[i])
+        i += 1u64
+    }
+    p.sc_arr_idents.truncate(mark)
+    IdRange.new(start, (n - mark).to_u32())
+}
+
+priv fn commit_idents(mut p: Parser, mark: u64) -> IdRange {
+    let start: u32 = p.tu.ident_lists.len().to_u32()
+    let n: u64 = p.sc_idents.len()
+    let i: u64 = mark
+    while i < n {
+        p.tu.ident_lists.push(p.sc_idents[i])
+        i += 1u64
+    }
+    p.sc_idents.truncate(mark)
+    IdRange.new(start, (n - mark).to_u32())
+}
+
+priv fn commit_params(mut p: Parser, mark: u64) -> IdRange {
+    let start: u32 = p.tu.func_params.len().to_u32()
+    let n: u64 = p.sc_params.len()
+    let i: u64 = mark
+    while i < n {
+        p.tu.func_params.push(p.sc_params[i])
+        i += 1u64
+    }
+    p.sc_params.truncate(mark)
+    IdRange.new(start, (n - mark).to_u32())
+}
+
+priv fn commit_tail_decls(mut p: Parser, mark: u64) -> IdRange {
+    let start: u32 = p.tu.single_decls_no_type.len().to_u32()
+    let n: u64 = p.sc_tail_decls.len()
+    let i: u64 = mark
+    while i < n {
+        p.tu.single_decls_no_type.push(p.sc_tail_decls[i])
+        i += 1u64
+    }
+    p.sc_tail_decls.truncate(mark)
+    IdRange.new(start, (n - mark).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Preprocessor Directive Parsing
+// ---------------------------------------------------------------------------
+
+priv fn pp_skip_space(src: [u8], pos0: u64, end: u64) -> u64 {
+    let p: u64 = pos0
+    loop {
+        while p < end && (src[p] == ' ' || src[p] == '\t') {
+            p += 1u64
+        }
+        if p + 1u64 < end && src[p] == '\\' && src[p + 1u64] == '\n' {
+            p += 2u64
+            continue
+        }
+        if p + 2u64 < end && src[p] == '\\' && src[p + 1u64] == '\r' && src[p + 2u64] == '\n' {
+            p += 3u64
+            continue
+        }
+        break
+    }
+    p
+}
+
+priv fn pp_read_ident(src: [u8], pos0: u64, end: u64) -> Option<(Span, u64)> {
+    if pos0 >= end || !is_id_start(src[pos0]) {
+        return .None
+    }
+    let p: u64 = pos0 + 1u64
+    while p < end && is_id_cont(src[p]) {
+        p += 1u64
+    }
+    .Some((Span.from_u64(pos0, p), p))
+}
+
+priv fn pp_read_u32(src: [u8], pos0: u64, end: u64) -> Option<(u32, u64)> {
+    let p: u64 = pos0
+    if p >= end || !is_digit(src[p]) {
+        return .None
+    }
+    let acc: u64 = 0u64
+    while p < end && is_digit(src[p]) {
+        acc = acc * 10u64 + (src[p] - '0').to_u64()
+        if acc > 0xFFFF_FFFFu64 {
+            return .None
+        }
+        p += 1u64
+    }
+    .Some((acc.to_u32(), p))
+}
+
+priv fn pp_eq(src: [u8], sp: Span, lit: [u8]) -> bool {
+    let s: u64 = sp.start.to_u64()
+    let len: u64 = sp.len().to_u64()
+    if len != lit.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < len {
+        if src[s + i] != lit[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_preprocessor(mut p: Parser, tok: Token) -> Preprocessor fails { ParseError } {
+    let src: [u8] = p.tu.source.view_of()
+    let start: u64 = tok.start.to_u64()
+    let end: u64 = tok.end.to_u64()
+    let cur: u64 = pp_skip_space(src, start + 1u64, end)
+    // Skip directive keyword itself
+    while cur < end && is_id_cont(src[cur]) {
+        cur += 1u64
+    }
+    cur = pp_skip_space(src, cur, end)
+
+    if tok.kind == .PpVersion {
+        let .Some((ver_u32, p1)) = pp_read_u32(src, cur, end) else {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected version number")
+        }
+        if ver_u32 > 65535u32 {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "version number overflows u16")
+        }
+        let p2: u64 = pp_skip_space(src, p1, end)
+        let profile: Option<PpVersionProfile> = .None
+        if p2 < end {
+            let .Some((prof_sp, p3)) = pp_read_ident(src, p2, end) else {
+                fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected version profile")
+            }
+            if pp_eq(src, prof_sp, "core") {
+                profile = .Some(.Core)
+            } else if pp_eq(src, prof_sp, "compatibility") {
+                profile = .Some(.Compatibility)
+            } else if pp_eq(src, prof_sp, "es") {
+                profile = .Some(.Es)
+            } else {
+                fail ParseError.new(.InvalidPreprocessor, prof_sp, "unknown version profile")
+            }
+            let p4: u64 = pp_skip_space(src, p3, end)
+            if p4 < end {
+                fail ParseError.new(.InvalidPreprocessor, tok.span(), "unexpected trailing tokens in #version")
+            }
+        }
+        return .Version { version: ver_u32.to_u16(), profile }
+    }
+
+    if tok.kind == .PpExtension {
+        let .Some((name_sp, p1)) = pp_read_ident(src, cur, end) else {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected extension name")
+        }
+        let name: PpExtName = if pp_eq(src, name_sp, "all") { .All } else { .Specific(name_sp) }
+        let p2: u64 = pp_skip_space(src, p1, end)
+        let behavior: Option<PpExtBehavior> = .None
+        if p2 < end {
+            if src[p2] != ':' {
+                fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected ':' in #extension")
+            }
+            let p3: u64 = pp_skip_space(src, p2 + 1u64, end)
+            let .Some((beh_sp, p4)) = pp_read_ident(src, p3, end) else {
+                fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected extension behavior")
+            }
+            if pp_eq(src, beh_sp, "require") {
+                behavior = .Some(.Require)
+            } else if pp_eq(src, beh_sp, "enable") {
+                behavior = .Some(.Enable)
+            } else if pp_eq(src, beh_sp, "warn") {
+                behavior = .Some(.Warn)
+            } else if pp_eq(src, beh_sp, "disable") {
+                behavior = .Some(.Disable)
+            } else {
+                fail ParseError.new(.InvalidPreprocessor, beh_sp, "unknown extension behavior")
+            }
+            let p5: u64 = pp_skip_space(src, p4, end)
+            if p5 < end {
+                fail ParseError.new(.InvalidPreprocessor, tok.span(), "unexpected trailing tokens in #extension")
+            }
+        }
+        return .Extension { name, behavior }
+    }
+
+    if tok.kind == .PpDefine {
+        let .Some((ident, p1)) = pp_read_ident(src, cur, end) else {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected macro identifier")
+        }
+        // Function-like macro requires '(' immediately after identifier (no whitespace)
+        if p1 < end && src[p1] == '(' {
+            let mark: u64 = p.sc_idents.len()
+            let q: u64 = pp_skip_space(src, p1 + 1u64, end)
+            if q < end && src[q] != ')' {
+                loop {
+                    let .Some((arg_sp, q2)) = pp_read_ident(src, q, end) else {
+                        p.sc_idents.truncate(mark)
+                        fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected macro parameter")
+                    }
+                    p.sc_idents.push(arg_sp)
+                    q = pp_skip_space(src, q2, end)
+                    if q < end && src[q] == ',' {
+                        q = pp_skip_space(src, q + 1u64, end)
+                        continue
+                    }
+                    break
+                }
+            }
+            if q >= end || src[q] != ')' {
+                p.sc_idents.truncate(mark)
+                fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected ')' in #define")
+            }
+            let vstart: u64 = pp_skip_space(src, q + 1u64, end)
+            let args: IdRange = commit_idents(mut p, mark)
+            return .DefineFunc { ident, args, value: Span.from_u64(vstart, end) }
+        }
+        let vstart: u64 = pp_skip_space(src, p1, end)
+        return .DefineObject { ident, value: Span.from_u64(vstart, end) }
+    }
+
+    if tok.kind == .PpUndef {
+        let .Some((ident, p1)) = pp_read_ident(src, cur, end) else {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected identifier in #undef")
+        }
+        if pp_skip_space(src, p1, end) < end {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "unexpected trailing tokens in #undef")
+        }
+        return .Undef(ident)
+    }
+
+    if tok.kind == .PpIf {
+        return .If(Span.from_u64(cur, end))
+    }
+    if tok.kind == .PpElIf {
+        return .ElIf(Span.from_u64(cur, end))
+    }
+    if tok.kind == .PpIfDef {
+        let .Some((ident, p1)) = pp_read_ident(src, cur, end) else {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected identifier in #ifdef")
+        }
+        if pp_skip_space(src, p1, end) < end {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "unexpected trailing tokens in #ifdef")
+        }
+        return .IfDef(ident)
+    }
+    if tok.kind == .PpIfNDef {
+        let .Some((ident, p1)) = pp_read_ident(src, cur, end) else {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected identifier in #ifndef")
+        }
+        if pp_skip_space(src, p1, end) < end {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "unexpected trailing tokens in #ifndef")
+        }
+        return .IfNDef(ident)
+    }
+    if tok.kind == .PpElse {
+        if cur < end {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "unexpected tokens after #else")
+        }
+        return .Else
+    }
+    if tok.kind == .PpEndIf {
+        if cur < end {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "unexpected tokens after #endif")
+        }
+        return .EndIf
+    }
+    if tok.kind == .PpInclude {
+        if cur >= end {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected path in #include")
+        }
+        let open: u8 = src[cur]
+        let close: u8 = if open == '<' { '>' } else if open == '"' { '"' } else {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected '<' or '\"' in #include")
+        }
+        let pstart: u64 = cur + 1u64
+        let q: u64 = pstart
+        while q < end && src[q] != close {
+            q += 1u64
+        }
+        if q >= end {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "unterminated path in #include")
+        }
+        if pp_skip_space(src, q + 1u64, end) < end {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "unexpected trailing tokens in #include")
+        }
+        let pspan: Span = Span.from_u64(pstart, q)
+        return .Include(if open == '<' { .Absolute(pspan) } else { .Relative(pspan) })
+    }
+    if tok.kind == .PpLine {
+        let .Some((line_num, p1)) = pp_read_u32(src, cur, end) else {
+            fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected line number in #line")
+        }
+        let p2: u64 = pp_skip_space(src, p1, end)
+        let src_num: Option<u32> = .None
+        if p2 < end {
+            let .Some((sn, p3)) = pp_read_u32(src, p2, end) else {
+                fail ParseError.new(.InvalidPreprocessor, tok.span(), "expected source string number in #line")
+            }
+            src_num = .Some(sn)
+            if pp_skip_space(src, p3, end) < end {
+                fail ParseError.new(.InvalidPreprocessor, tok.span(), "unexpected trailing tokens in #line")
+            }
+        }
+        return .Line { line: line_num, source_string_number: src_num }
+    }
+    if tok.kind == .PpPragma {
+        return .Pragma(Span.from_u64(cur, end))
+    }
+    // PpError
+    .Error(Span.from_u64(cur, end))
+}
+
+// ---------------------------------------------------------------------------
+// Qualifiers, Array Specifiers, Structs & Types
+// ---------------------------------------------------------------------------
+
+priv fn parse_array_specifier(mut p: Parser) -> IdRange fails { ParseError } {
+    let mark: u64 = p.sc_dims.len()
+    while p.cur.kind == .LBracket {
+        let _ = p_advance(mut p)?
+        if p.cur.kind == .RBracket {
+            let _ = p_advance(mut p)?
+            p.sc_dims.push(.Unsized)
+        } else {
+            let dim_expr: ExprId = parse_cond_expr(mut p)?
+            let _ = p_expect(mut p, .RBracket, "expected ']' in array specifier")?
+            p.sc_dims.push(.ExplicitlySized(dim_expr))
+        }
+    }
+    commit_dims(mut p, mark)
+}
+
+priv fn parse_opt_array_specifier(mut p: Parser) -> Option<IdRange> fails { ParseError } {
+    if p.cur.kind == .LBracket {
+        .Some(parse_array_specifier(mut p)?)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_arrayed_ident(mut p: Parser) -> ArrayedIdent fails { ParseError } {
+    let ident: Span = p_expect_ident(mut p)?
+    let array_spec: Option<IdRange> = parse_opt_array_specifier(mut p)?
+    ArrayedIdent { ident, array_spec }
+}
+
+priv fn parse_layout_qualifier(mut p: Parser) -> IdRange fails { ParseError } {
+    let _ = p_expect(mut p, .KwLayout, "expected 'layout'")?
+    let _ = p_expect(mut p, .LParen, "expected '(' after 'layout'")?
+    let mark: u64 = p.sc_layouts.len()
+    if p.cur.kind != .RParen {
+        loop {
+            if p.cur.kind == .KwShared {
+                let _ = p_advance(mut p)?
+                p.sc_layouts.push(.Shared)
+            } else {
+                let name: Span = p_expect_ident(mut p)?
+                let expr: Option<ExprId> = if p_eat(mut p, .Eq)? {
+                    .Some(parse_cond_expr(mut p)?)
+                } else {
+                    .None
+                }
+                p.sc_layouts.push(.Identifier { name, expr })
+            }
+            if !p_eat(mut p, .Comma)? {
+                break
+            }
+        }
+    }
+    let _ = p_expect(mut p, .RParen, "expected ')' after layout qualifiers")?
+    if p.sc_layouts.len() == mark {
+        fail ParseError.new(.UnexpectedToken, p.cur.span(), "empty layout qualifier list")
+    }
+    commit_layouts(mut p, mark)
+}
+
+priv fn parse_type_qualifier_spec(mut p: Parser) -> TypeQualifierSpec fails { ParseError } {
+    let k: TokenKind = p.cur.kind
+    if k == .KwLayout {
+        return .Layout(parse_layout_qualifier(mut p)?)
+    }
+    if k == .KwSubroutine {
+        let _ = p_advance(mut p)?
+        if p_eat(mut p, .LParen)? {
+            let mark: u64 = p.sc_idents.len()
+            if p.cur.kind != .RParen {
+                loop {
+                    let tn: Span = p_expect_ident(mut p)?
+                    p.sc_idents.push(tn)
+                    if !p_eat(mut p, .Comma)? {
+                        break
+                    }
+                }
+            }
+            let _ = p_expect(mut p, .RParen, "expected ')' after subroutine types")?
+            return .Storage(.Subroutine(commit_idents(mut p, mark)))
+        }
+        return .Storage(.Subroutine(IdRange.empty()))
+    }
+    let _ = p_advance(mut p)?
+    match k {
+        .KwConst => .Storage(.Const),
+        .KwInOut => .Storage(.InOut),
+        .KwIn => .Storage(.In),
+        .KwOut => .Storage(.Out),
+        .KwCentroid => .Storage(.Centroid),
+        .KwPatch => .Storage(.Patch),
+        .KwSample => .Storage(.Sample),
+        .KwUniform => .Storage(.Uniform),
+        .KwAttribute => .Storage(.Attribute),
+        .KwVarying => .Storage(.Varying),
+        .KwBuffer => .Storage(.Buffer),
+        .KwShared => .Storage(.Shared),
+        .KwCoherent => .Storage(.Coherent),
+        .KwVolatile => .Storage(.Volatile),
+        .KwRestrict => .Storage(.Restrict),
+        .KwReadOnly => .Storage(.ReadOnly),
+        .KwWriteOnly => .Storage(.WriteOnly),
+        .KwHighp => .Precision(.High),
+        .KwMediump => .Precision(.Medium),
+        .KwLowp => .Precision(.Low),
+        .KwSmooth => .Interpolation(.Smooth),
+        .KwFlat => .Interpolation(.Flat),
+        .KwNoPerspective => .Interpolation(.NoPerspective),
+        .KwInvariant => .Invariant,
+        .KwPrecise => .Precise,
+        _ => fail ParseError.new(.UnexpectedToken, p.cur.span(), "expected type qualifier"),
+    }
+}
+
+priv fn parse_opt_type_qualifier(mut p: Parser) -> Option<IdRange> fails { ParseError } {
+    if !p.cur.kind.is_qualifier() {
+        return .None
+    }
+    let mark: u64 = p.sc_quals.len()
+    while p.cur.kind.is_qualifier() {
+        let q: TypeQualifierSpec = parse_type_qualifier_spec(mut p)?
+        p.sc_quals.push(q)
+    }
+    .Some(commit_quals(mut p, mark))
+}
+
+priv fn parse_struct_field(mut p: Parser) -> StructField fails { ParseError } {
+    let qualifier: Option<IdRange> = parse_opt_type_qualifier(mut p)?
+    let ty: TypeSpecId = parse_type_spec(mut p)?
+    let mark: u64 = p.sc_arr_idents.len()
+    loop {
+        let ai: ArrayedIdent = parse_arrayed_ident(mut p)?
+        p.sc_arr_idents.push(ai)
+        if !p_eat(mut p, .Comma)? {
+            break
+        }
+    }
+    let _ = p_expect(mut p, .Semi, "expected ';' after struct field")?
+    let idents: IdRange = commit_arr_idents(mut p, mark)
+    StructField { qualifier, ty, idents }
+}
+
+priv fn parse_struct_spec(mut p: Parser) -> StructId fails { ParseError } {
+    p_enter_depth(mut p)?
+    let _ = p_expect(mut p, .KwStruct, "expected 'struct'")?
+    let name: Option<Span> = if p.cur.kind == .Ident {
+        .Some(p_expect_ident(mut p)?)
+    } else {
+        .None
+    }
+    let _ = p_expect(mut p, .LBrace, "expected '{' in struct specifier")?
+    let mark: u64 = p.sc_fields.len()
+    while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+        let f: StructField = parse_struct_field(mut p)?
+        p.sc_fields.push(f)
+    }
+    if p.sc_fields.len() == mark {
+        p.sc_fields.truncate(mark)
+        p_leave_depth(mut p)
+        fail ParseError.new(.EmptyStruct, p.cur.span(), "struct must have at least one field")
+    }
+    let _ = p_expect(mut p, .RBrace, "expected '}' after struct fields")?
+    let fields: IdRange = commit_fields(mut p, mark)
+    p_leave_depth(mut p)
+    p.tu.push_struct(StructSpec { name, fields })
+}
+
+priv fn parse_type_spec_non_array(mut p: Parser) -> TypeSpecNonArray fails { ParseError } {
+    match p.cur.kind {
+        .TypeKw(bt) => {
+            let _ = p_advance(mut p)?
+            .Builtin(bt)
+        },
+        .KwStruct => .Struct(parse_struct_spec(mut p)?),
+        .Ident => {
+            let tok: Token = p_advance(mut p)?
+            .TypeName(tok.span())
+        },
+        _ => fail ParseError.new(.ExpectedType, p.cur.span(), "expected type specifier"),
+    }
+}
+
+priv fn parse_type_spec(mut p: Parser) -> TypeSpecId fails { ParseError } {
+    let ty: TypeSpecNonArray = parse_type_spec_non_array(mut p)?
+    let array_spec: Option<IdRange> = parse_opt_array_specifier(mut p)?
+    p.tu.push_type_spec(TypeSpec { ty, array_spec })
+}
+
+priv fn parse_fully_specified_type(mut p: Parser) -> FullySpecifiedType fails { ParseError } {
+    let qualifier: Option<IdRange> = parse_opt_type_qualifier(mut p)?
+    let ty: TypeSpecId = parse_type_spec(mut p)?
+    FullySpecifiedType { qualifier, ty }
+}
+
+// ---------------------------------------------------------------------------
+// Initializers, Declarations, Blocks & Functions
+// ---------------------------------------------------------------------------
+
+priv fn parse_initializer(mut p: Parser) -> InitId fails { ParseError } {
+    p_enter_depth(mut p)?
+    if p_eat(mut p, .LBrace)? {
+        let mark: u64 = p.sc_inits.len()
+        if p.cur.kind != .RBrace {
+            loop {
+                let item: InitId = parse_initializer(mut p)?
+                p.sc_inits.push(item)
+                if !p_eat(mut p, .Comma)? {
+                    break
+                }
+                if p.cur.kind == .RBrace {
+                    break
+                }
+            }
+        }
+        let _ = p_expect(mut p, .RBrace, "expected '}' in initializer list")?
+        if p.sc_inits.len() == mark {
+            p_leave_depth(mut p)
+            fail ParseError.new(.ExpectedExpr, p.cur.span(), "empty initializer list")
+        }
+        let list: IdRange = commit_inits(mut p, mark)
+        p_leave_depth(mut p)
+        return p.tu.push_init(.List(list))
+    }
+    let expr: ExprId = parse_assignment_expr(mut p)?
+    p_leave_depth(mut p)
+    p.tu.push_init(.Simple(expr))
+}
+
+priv fn parse_func_param(mut p: Parser) -> FuncParam fails { ParseError } {
+    let qualifier: Option<IdRange> = parse_opt_type_qualifier(mut p)?
+    let ty: TypeSpecId = parse_type_spec(mut p)?
+    if p.cur.kind == .Ident {
+        let ident: ArrayedIdent = parse_arrayed_ident(mut p)?
+        return .Named { qualifier, ty, ident }
+    }
+    .Unnamed { qualifier, ty }
+}
+
+priv fn parse_func_proto_after_name(mut p: Parser, ty: FullySpecifiedType, name: Span) -> FuncProtoId fails { ParseError } {
+    let _ = p_expect(mut p, .LParen, "expected '(' in function prototype")?
+    let mark: u64 = p.sc_params.len()
+    if p.cur.kind != .RParen {
+        loop {
+            let param: FuncParam = parse_func_param(mut p)?
+            p.sc_params.push(param)
+            if !p_eat(mut p, .Comma)? {
+                break
+            }
+        }
+    }
+    let _ = p_expect(mut p, .RParen, "expected ')' after function parameters")?
+    let params: IdRange = commit_params(mut p, mark)
+    p.tu.push_func_proto(FuncProto { ty, name, params })
+}
+
+priv fn parse_init_decl_list_after_type(mut p: Parser, ty: FullySpecifiedType) -> InitDeclListId fails { ParseError } {
+    let head_name: Option<Span> = .None
+    let head_arr: Option<IdRange> = .None
+    let head_init: Option<InitId> = .None
+    if p.cur.kind == .Ident {
+        head_name = .Some(p_expect_ident(mut p)?)
+        head_arr = parse_opt_array_specifier(mut p)?
+        if p_eat(mut p, .Eq)? {
+            head_init = .Some(parse_initializer(mut p)?)
+        }
+    }
+    let mark: u64 = p.sc_tail_decls.len()
+    while p_eat(mut p, .Comma)? {
+        let ident: ArrayedIdent = parse_arrayed_ident(mut p)?
+        let init: Option<InitId> = if p_eat(mut p, .Eq)? {
+            .Some(parse_initializer(mut p)?)
+        } else {
+            .None
+        }
+        p.sc_tail_decls.push(SingleDeclNoType { ident, init })
+    }
+    let tail: IdRange = commit_tail_decls(mut p, mark)
+    p.tu.push_init_decl_list(InitDeclList {
+        head: SingleDecl { ty, name: head_name, array_spec: head_arr, init: head_init },
+        tail,
+    })
+}
+
+priv fn parse_precision_decl(mut p: Parser) -> DeclId fails { ParseError } {
+    let _ = p_expect(mut p, .KwPrecision, "expected 'precision'")?
+    let qual: PrecisionQualifier = match p.cur.kind {
+        .KwHighp => { let _ = p_advance(mut p)?; .High },
+        .KwMediump => { let _ = p_advance(mut p)?; .Medium },
+        .KwLowp => { let _ = p_advance(mut p)?; .Low },
+        _ => fail ParseError.new(.UnexpectedToken, p.cur.span(), "expected precision qualifier"),
+    }
+    let ty: TypeSpecId = parse_type_spec(mut p)?
+    let _ = p_expect(mut p, .Semi, "expected ';' after precision declaration")?
+    p.tu.push_decl(.Precision { qual, ty })
+}
+
+priv fn parse_block_after_qual(mut p: Parser, qualifier: IdRange) -> DeclId fails { ParseError } {
+    let name: Span = p_expect_ident(mut p)?
+    let _ = p_expect(mut p, .LBrace, "expected '{' in interface block")?
+    let mark: u64 = p.sc_fields.len()
+    while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+        let f: StructField = parse_struct_field(mut p)?
+        p.sc_fields.push(f)
+    }
+    if p.sc_fields.len() == mark {
+        p.sc_fields.truncate(mark)
+        fail ParseError.new(.EmptyBlock, p.cur.span(), "interface block must have at least one field")
+    }
+    let _ = p_expect(mut p, .RBrace, "expected '}' after interface block fields")?
+    let fields: IdRange = commit_fields(mut p, mark)
+    let ident: Option<ArrayedIdent> = if p.cur.kind == .Ident {
+        .Some(parse_arrayed_ident(mut p)?)
+    } else {
+        .None
+    }
+    let _ = p_expect(mut p, .Semi, "expected ';' after interface block")?
+    let bid: BlockId = p.tu.push_block(Block { qualifier, name, fields, ident })
+    p.tu.push_decl(.Block(bid))
+}
+
+priv fn parse_global_after_qual(mut p: Parser, qualifier: IdRange) -> DeclId fails { ParseError } {
+    let mark: u64 = p.sc_idents.len()
+    while p_eat(mut p, .Comma)? {
+        let id: Span = p_expect_ident(mut p)?
+        p.sc_idents.push(id)
+    }
+    let _ = p_expect(mut p, .Semi, "expected ';' after global qualifier declaration")?
+    let idents: IdRange = commit_idents(mut p, mark)
+    p.tu.push_decl(.Global { qualifier, idents })
+}
+
+/// Parse a declaration (used inside statements and `for` init).
+priv fn parse_declaration(mut p: Parser) -> DeclId fails { ParseError } {
+    if p.cur.kind == .KwPrecision {
+        return parse_precision_decl(mut p)?
+    }
+    let qual_opt: Option<IdRange> = parse_opt_type_qualifier(mut p)?
+    if qual_opt is .Some(q) {
+        if p.cur.kind == .Semi || p.cur.kind == .Comma {
+            return parse_global_after_qual(mut p, q)?
+        }
+        if p.cur.kind == .Ident {
+            let t2: Token = p_peek2(p)?
+            if t2.kind == .LBrace {
+                return parse_block_after_qual(mut p, q)?
+            }
+        }
+    }
+    let ty_spec: TypeSpecId = parse_type_spec(mut p)?
+    let fst: FullySpecifiedType = FullySpecifiedType { qualifier: qual_opt, ty: ty_spec }
+    if p.cur.kind == .Ident {
+        let t2: Token = p_peek2(p)?
+        if t2.kind == .LParen {
+            let name: Span = p_expect_ident(mut p)?
+            let proto: FuncProtoId = parse_func_proto_after_name(mut p, fst, name)?
+            let _ = p_expect(mut p, .Semi, "expected ';' after function prototype")?
+            return p.tu.push_decl(.FunctionPrototype(proto))
+        }
+    }
+    let idl: InitDeclListId = parse_init_decl_list_after_type(mut p, fst)?
+    let _ = p_expect(mut p, .Semi, "expected ';' after declaration")?
+    p.tu.push_decl(.InitDeclaratorList(idl))
+}
+
+/// Parse a top-level `ExternalDecl` (preprocessor, function definition, or declaration).
+priv fn parse_external_decl(mut p: Parser) -> ExternalDecl fails { ParseError } {
+    if p.cur.kind.is_preprocessor() {
+        let tok: Token = p_advance(mut p)?
+        return .Preprocessor(parse_preprocessor(mut p, tok)?)
+    }
+    if p.cur.kind == .KwPrecision {
+        return .Declaration(parse_precision_decl(mut p)?)
+    }
+    let qual_opt: Option<IdRange> = parse_opt_type_qualifier(mut p)?
+    if qual_opt is .Some(q) {
+        if p.cur.kind == .Semi || p.cur.kind == .Comma {
+            return .Declaration(parse_global_after_qual(mut p, q)?)
+        }
+        if p.cur.kind == .Ident {
+            let t2: Token = p_peek2(p)?
+            if t2.kind == .LBrace {
+                return .Declaration(parse_block_after_qual(mut p, q)?)
+            }
+        }
+    }
+    let ty_spec: TypeSpecId = parse_type_spec(mut p)?
+    let fst: FullySpecifiedType = FullySpecifiedType { qualifier: qual_opt, ty: ty_spec }
+    if p.cur.kind == .Ident {
+        let t2: Token = p_peek2(p)?
+        if t2.kind == .LParen {
+            let name: Span = p_expect_ident(mut p)?
+            let proto: FuncProtoId = parse_func_proto_after_name(mut p, fst, name)?
+            if p.cur.kind == .LBrace {
+                let body: IdRange = parse_compound_body(mut p)?
+                let fd: FuncDefId = p.tu.push_func_def(FuncDef { prototype: proto, body })
+                return .FunctionDefinition(fd)
+            }
+            let _ = p_expect(mut p, .Semi, "expected ';' or '{' after function prototype")?
+            let d: DeclId = p.tu.push_decl(.FunctionPrototype(proto))
+            return .Declaration(d)
+        }
+    }
+    let idl: InitDeclListId = parse_init_decl_list_after_type(mut p, fst)?
+    let _ = p_expect(mut p, .Semi, "expected ';' after declaration")?
+    .Declaration(p.tu.push_decl(.InitDeclaratorList(idl)))
+}
+
+// ---------------------------------------------------------------------------
+// 15-Level Pratt + Recursive-Descent Expression Parser
+// ---------------------------------------------------------------------------
+
+priv fn parse_call_args(mut p: Parser) -> IdRange fails { ParseError } {
+    let _ = p_expect(mut p, .LParen, "expected '(' in function call")?
+    let mark: u64 = p.sc_exprs.len()
+    if p.cur.kind == .RParen {
+        let _ = p_advance(mut p)?
+        return IdRange.empty()
+    }
+    // GLSL allows `foo(void)` as empty parameter list
+    if p.cur.kind == .TypeKw(.Void) {
+        let t2: Token = p_peek2(p)?
+        if t2.kind == .RParen {
+            let _ = p_advance(mut p)?
+            let _ = p_advance(mut p)?
+            return IdRange.empty()
+        }
+    }
+    loop {
+        let arg: ExprId = parse_assignment_expr(mut p)?
+        p.sc_exprs.push(arg)
+        if !p_eat(mut p, .Comma)? {
+            break
+        }
+    }
+    let _ = p_expect(mut p, .RParen, "expected ')' after call arguments")?
+    commit_exprs(mut p, mark)
+}
+
+priv fn parse_primary(mut p: Parser) -> ExprId fails { ParseError } {
+    let tok: Token = p.cur
+    if tok.kind == .LParen {
+        p_enter_depth(mut p)?
+        let _ = p_advance(mut p)?
+        let inner: ExprId = parse_expr(mut p)?
+        let _ = p_expect(mut p, .RParen, "expected ')' after parenthesized expression")?
+        p_leave_depth(mut p)
+        return inner
+    }
+    if tok.kind == .FloatLit {
+        let _ = p_advance(mut p)?
+        let v: f32 = parse_f32_lit(p.tu.source.view_of(), tok.span())?
+        return p.tu.push_expr(.FloatConst(v))
+    }
+    if tok.kind == .DoubleLit {
+        let _ = p_advance(mut p)?
+        let v: f64 = parse_f64_lit(p.tu.source.view_of(), tok.span())?
+        return p.tu.push_expr(.DoubleConst(v))
+    }
+    if tok.kind == .UIntLit {
+        let _ = p_advance(mut p)?
+        let v: u32 = parse_u32_lit(p.tu.source.view_of(), tok.span())?
+        return p.tu.push_expr(.UIntConst(v))
+    }
+    if tok.kind == .IntLit {
+        let _ = p_advance(mut p)?
+        let v: u32 = parse_u32_lit(p.tu.source.view_of(), tok.span())?
+        return p.tu.push_expr(.IntConst(v.to_i32()))
+    }
+    if tok.kind == .KwTrue {
+        let _ = p_advance(mut p)?
+        return p.tu.push_expr(.BoolConst(true))
+    }
+    if tok.kind == .KwFalse {
+        let _ = p_advance(mut p)?
+        return p.tu.push_expr(.BoolConst(false))
+    }
+    if tok.kind == .Ident || tok.kind is .TypeKw(_) {
+        let _ = p_advance(mut p)?
+        if p.cur.kind == .LParen {
+            p_enter_depth(mut p)?
+            let args: IdRange = parse_call_args(mut p)?
+            p_leave_depth(mut p)
+            return p.tu.push_expr(.FunCall { fun: .Identifier(tok.span()), args })
+        }
+        return p.tu.push_expr(.Variable(tok.span()))
+    }
+    fail ParseError.new(.ExpectedExpr, tok.span(), "expected primary expression")
+}
+
+priv fn parse_postfix(mut p: Parser) -> ExprId fails { ParseError } {
+    let expr: ExprId = parse_primary(mut p)?
+    loop {
+        let k: TokenKind = p.cur.kind
+        if k == .LBracket {
+            p_enter_depth(mut p)?
+            let arr: IdRange = parse_array_specifier(mut p)?
+            p_leave_depth(mut p)
+            expr = p.tu.push_expr(.Bracket { expr, array_spec: arr })
+            continue
+        }
+        if k == .Dot {
+            let _ = p_advance(mut p)?
+            let field: Span = p_expect_ident(mut p)?
+            expr = p.tu.push_expr(.Dot { expr, field })
+            continue
+        }
+        if k == .LParen {
+            p_enter_depth(mut p)?
+            let args: IdRange = parse_call_args(mut p)?
+            p_leave_depth(mut p)
+            expr = p.tu.push_expr(.FunCall { fun: .Expr(expr), args })
+            continue
+        }
+        if k == .PlusPlus {
+            let _ = p_advance(mut p)?
+            expr = p.tu.push_expr(.PostInc(expr))
+            continue
+        }
+        if k == .MinusMinus {
+            let _ = p_advance(mut p)?
+            expr = p.tu.push_expr(.PostDec(expr))
+            continue
+        }
+        break
+    }
+    expr
+}
+
+priv fn token_to_unary_op(k: TokenKind) -> Option<UnaryOp> {
+    match k {
+        .PlusPlus => .Some(.Inc),
+        .MinusMinus => .Some(.Dec),
+        .Plus => .Some(.Add),
+        .Minus => .Some(.Minus),
+        .Bang => .Some(.Not),
+        .Tilde => .Some(.Complement),
+        _ => .None,
+    }
+}
+
+priv fn parse_unary(mut p: Parser) -> ExprId fails { ParseError } {
+    if token_to_unary_op(p.cur.kind) is .Some(op) {
+        p_enter_depth(mut p)?
+        let _ = p_advance(mut p)?
+        let inner: ExprId = parse_unary(mut p)?
+        p_leave_depth(mut p)
+        return p.tu.push_expr(.Unary { op, expr: inner })
+    }
+    parse_postfix(mut p)?
+}
+
+/// Binary operator left-binding power (10..=110) matching GLSL 4.50 precedence levels 4..=14.
+@inline
+priv fn binary_bp(k: TokenKind) -> (Option<BinaryOp>, u8) {
+    match k {
+        .PipePipe => (.Some(.Or), 10u8),
+        .CaretCaret => (.Some(.Xor), 20u8),
+        .AmpAmp => (.Some(.And), 30u8),
+        .Pipe => (.Some(.BitOr), 40u8),
+        .Caret => (.Some(.BitXor), 50u8),
+        .Amp => (.Some(.BitAnd), 60u8),
+        .EqEq => (.Some(.Equal), 70u8),
+        .BangEq => (.Some(.NonEqual), 70u8),
+        .Lt => (.Some(.Lt), 80u8),
+        .Gt => (.Some(.Gt), 80u8),
+        .LtEq => (.Some(.Lte), 80u8),
+        .GtEq => (.Some(.Gte), 80u8),
+        .LShift => (.Some(.LShift), 90u8),
+        .RShift => (.Some(.RShift), 90u8),
+        .Plus => (.Some(.Add), 100u8),
+        .Minus => (.Some(.Sub), 100u8),
+        .Star => (.Some(.Mult), 110u8),
+        .Slash => (.Some(.Div), 110u8),
+        .Percent => (.Some(.Mod), 110u8),
+        _ => (.None, 0u8),
+    }
+}
+
+priv fn parse_binary_bp(mut p: Parser, min_bp: u8) -> ExprId fails { ParseError } {
+    let lhs: ExprId = parse_unary(mut p)?
+    loop {
+        let (op_opt, l_bp) = binary_bp(p.cur.kind)
+        let .Some(op) = op_opt else { break }
+        if l_bp < min_bp {
+            break
+        }
+        p_enter_depth(mut p)?
+        let _ = p_advance(mut p)?
+        let rhs: ExprId = parse_binary_bp(mut p, l_bp + 1u8)?
+        p_leave_depth(mut p)
+        lhs = p.tu.push_expr(.Binary { op, lhs, rhs })
+    }
+    lhs
+}
+
+/// Conditional expression (level 15): `logical_or ('?' expr ':' assignment_expr)*`.
+priv fn parse_cond_expr(mut p: Parser) -> ExprId fails { ParseError } {
+    let expr: ExprId = parse_binary_bp(mut p, 1u8)?
+    while p.cur.kind == .Question {
+        p_enter_depth(mut p)?
+        let _ = p_advance(mut p)?
+        let then_expr: ExprId = parse_expr(mut p)?
+        let _ = p_expect(mut p, .Colon, "expected ':' in ternary expression")?
+        let else_expr: ExprId = parse_assignment_expr(mut p)?
+        p_leave_depth(mut p)
+        expr = p.tu.push_expr(.Ternary { cond: expr, then_expr, else_expr })
+    }
+    expr
+}
+
+priv fn token_to_assign_op(k: TokenKind) -> Option<AssignmentOp> {
+    match k {
+        .Eq => .Some(.Equal),
+        .StarEq => .Some(.Mult),
+        .SlashEq => .Some(.Div),
+        .PercentEq => .Some(.Mod),
+        .PlusEq => .Some(.Add),
+        .MinusEq => .Some(.Sub),
+        .LShiftEq => .Some(.LShift),
+        .RShiftEq => .Some(.RShift),
+        .AmpEq => .Some(.And),
+        .CaretEq => .Some(.Xor),
+        .PipeEq => .Some(.Or),
+        _ => .None,
+    }
+}
+
+/// Assignment expression (level 16, right-associative).
+priv fn parse_assignment_expr(mut p: Parser) -> ExprId fails { ParseError } {
+    let lhs: ExprId = parse_cond_expr(mut p)?
+    if token_to_assign_op(p.cur.kind) is .Some(op) {
+        match p.tu.expr(lhs) {
+            .Binary { .. } | .Ternary { .. } | .Assignment { .. } | .Comma { .. } => {
+                fail ParseError.new(.UnexpectedToken, p.cur.span(), "invalid assignment target")
+            },
+            _ => (),
+        }
+        p_enter_depth(mut p)?
+        let _ = p_advance(mut p)?
+        let rhs: ExprId = parse_assignment_expr(mut p)?
+        p_leave_depth(mut p)
+        return p.tu.push_expr(.Assignment { lhs, op, rhs })
+    }
+    lhs
+}
+
+/// General expression (level 17, comma operator).
+priv fn parse_expr(mut p: Parser) -> ExprId fails { ParseError } {
+    let first: ExprId = parse_assignment_expr(mut p)?
+    if p.cur.kind == .Comma {
+        p_enter_depth(mut p)?
+        let _ = p_advance(mut p)?
+        let rest: ExprId = parse_expr(mut p)?
+        p_leave_depth(mut p)
+        return p.tu.push_expr(.Comma { lhs: first, rhs: rest })
+    }
+    first
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Lookahead Disambiguators for Declarations vs Expressions
+// ---------------------------------------------------------------------------
+
+/// Scan past zero or more balanced `[...]` array dimensions starting from a copied lexer
+/// positioned after the first token (`Ident` or `TypeKw`), returning the token right after.
+priv fn peek_after_array_dims(src: [u8], pos0: u64) -> Token fails { ParseError } {
+    let it: GlslTokenIter = GlslTokenIter { src, pos: pos0 }
+    let tok: Token = match it.next() catch { e => fail ParseError.from_lex(e) } {
+        .Some(t) => t,
+        .None => return Token.new(.Eof, src.len.to_u32(), src.len.to_u32()),
+    }
+    let guard: u64 = 0u64
+    while tok.kind == .LBracket && guard < 16u64 {
+        guard += 1u64
+        let depth: u64 = 1u64
+        while depth > 0u64 {
+            let t: Token = match it.next() catch { e => fail ParseError.from_lex(e) } {
+                .Some(x) => x,
+                .None => return Token.new(.Eof, src.len.to_u32(), src.len.to_u32()),
+            }
+            if t.kind == .LBracket {
+                depth += 1u64
+            } else if t.kind == .RBracket {
+                depth -= 1u64
+            }
+        }
+        tok = match it.next() catch { e => fail ParseError.from_lex(e) } {
+            .Some(x) => x,
+            .None => return Token.new(.Eof, src.len.to_u32(), src.len.to_u32()),
+        }
+    }
+    tok
+}
+
+/// Decide in O(1) without backtracking whether the current statement starts a `Declaration`.
+priv fn looks_like_declaration(p: Parser) -> bool fails { ParseError } {
+    let k: TokenKind = p.cur.kind
+    if k == .KwPrecision || k == .KwStruct || k.is_qualifier() {
+        return true
+    }
+    if k is .TypeKw(_) {
+        let after: Token = peek_after_array_dims(p.tu.source.view_of(), p.pos)?
+        // `vec3(1.0);` or `float[2](1.0, 2.0);` is an expression, whereas `float x;` is a decl
+        return after.kind == .Ident || after.kind == .Semi
+    }
+    if k == .Ident {
+        let after: Token = peek_after_array_dims(p.tu.source.view_of(), p.pos)?
+        // `MyStruct x;` or `MyStruct[2] x;` is a declaration
+        return after.kind == .Ident
+    }
+    false
+}
+
+/// Decide without backtracking whether a `while`/`for` condition is `Type ident = init`.
+priv fn looks_like_condition_assign(p: Parser) -> bool fails { ParseError } {
+    let k: TokenKind = p.cur.kind
+    if k.is_qualifier() || k == .KwStruct {
+        return true
+    }
+    if k is .TypeKw(_) || k == .Ident {
+        let bytes: [u8] = p.tu.source.view_of()
+        let it: GlslTokenIter = GlslTokenIter { src: bytes, pos: p.pos }
+        let t1: Token = match it.next() catch { e => fail ParseError.from_lex(e) } {
+            .Some(t) => t,
+            .None => return false,
+        }
+        // Skip optional `[...]` on the type specifier
+        let guard: u64 = 0u64
+        while t1.kind == .LBracket && guard < 16u64 {
+            guard += 1u64
+            let d: u64 = 1u64
+            while d > 0u64 {
+                let x: Token = match it.next() catch { e => fail ParseError.from_lex(e) } {
+                    .Some(tk) => tk,
+                    .None => return false,
+                }
+                if x.kind == .LBracket { d += 1u64 }
+                else if x.kind == .RBracket { d -= 1u64 }
+            }
+            t1 = match it.next() catch { e => fail ParseError.from_lex(e) } {
+                .Some(tk) => tk,
+                .None => return false,
+            }
+        }
+        if t1.kind != .Ident {
+            return false
+        }
+        let t2: Token = match it.next() catch { e => fail ParseError.from_lex(e) } {
+            .Some(tk) => tk,
+            .None => return false,
+        }
+        return t2.kind == .Eq
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+priv fn parse_condition(mut p: Parser) -> Condition fails { ParseError } {
+    if looks_like_condition_assign(p)? {
+        let ty: FullySpecifiedType = parse_fully_specified_type(mut p)?
+        let ident: Span = p_expect_ident(mut p)?
+        let _ = p_expect(mut p, .Eq, "expected '=' in condition assignment")?
+        let init: InitId = parse_initializer(mut p)?
+        return .Assignment { ty, ident, init }
+    }
+    .Expr(parse_expr(mut p)?)
+}
+
+priv fn parse_compound_body(mut p: Parser) -> IdRange fails { ParseError } {
+    p_enter_depth(mut p)?
+    let _ = p_expect(mut p, .LBrace, "expected '{'")?
+    let mark: u64 = p.sc_stmts.len()
+    while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+        let st: StmtId = parse_stmt(mut p)?
+        p.sc_stmts.push(st)
+    }
+    let _ = p_expect(mut p, .RBrace, "expected '}'")?
+    let range: IdRange = commit_stmts(mut p, mark)
+    p_leave_depth(mut p)
+    range
+}
+
+priv fn parse_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let k: TokenKind = p.cur.kind
+    if k == .LBrace {
+        let body: IdRange = parse_compound_body(mut p)?
+        return p.tu.push_stmt(.Compound(body))
+    }
+    if k == .Semi {
+        let _ = p_advance(mut p)?
+        return p.tu.push_stmt(.Expression(.None))
+    }
+    if k == .KwContinue {
+        let _ = p_advance(mut p)?
+        let _ = p_expect(mut p, .Semi, "expected ';' after 'continue'")?
+        return p.tu.push_stmt(.Jump(.Continue))
+    }
+    if k == .KwBreak {
+        let _ = p_advance(mut p)?
+        let _ = p_expect(mut p, .Semi, "expected ';' after 'break'")?
+        return p.tu.push_stmt(.Jump(.Break))
+    }
+    if k == .KwDiscard {
+        let _ = p_advance(mut p)?
+        let _ = p_expect(mut p, .Semi, "expected ';' after 'discard'")?
+        return p.tu.push_stmt(.Jump(.Discard))
+    }
+    if k == .KwReturn {
+        let _ = p_advance(mut p)?
+        let val: Option<ExprId> = if p.cur.kind != .Semi {
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        let _ = p_expect(mut p, .Semi, "expected ';' after 'return'")?
+        return p.tu.push_stmt(.Jump(.Return(val)))
+    }
+    if k == .KwIf {
+        p_enter_depth(mut p)?
+        let _ = p_advance(mut p)?
+        let _ = p_expect(mut p, .LParen, "expected '(' after 'if'")?
+        let cond: ExprId = parse_expr(mut p)?
+        let _ = p_expect(mut p, .RParen, "expected ')' after 'if' condition")?
+        let then_stmt: StmtId = parse_stmt(mut p)?
+        let else_stmt: Option<StmtId> = if p_eat(mut p, .KwElse)? {
+            .Some(parse_stmt(mut p)?)
+        } else {
+            .None
+        }
+        p_leave_depth(mut p)
+        return p.tu.push_stmt(.Selection { cond, then_stmt, else_stmt })
+    }
+    if k == .KwSwitch {
+        p_enter_depth(mut p)?
+        let _ = p_advance(mut p)?
+        let _ = p_expect(mut p, .LParen, "expected '(' after 'switch'")?
+        let head: ExprId = parse_expr(mut p)?
+        let _ = p_expect(mut p, .RParen, "expected ')' after 'switch' expression")?
+        let _ = p_expect(mut p, .LBrace, "expected '{' in 'switch' statement")?
+        let mark: u64 = p.sc_stmts.len()
+        while p.cur.kind != .RBrace && p.cur.kind != .Eof {
+            let st: StmtId = parse_stmt(mut p)?
+            p.sc_stmts.push(st)
+        }
+        let _ = p_expect(mut p, .RBrace, "expected '}' after 'switch' body")?
+        let body: IdRange = commit_stmts(mut p, mark)
+        p_leave_depth(mut p)
+        return p.tu.push_stmt(.Switch { head, body })
+    }
+    if k == .KwCase {
+        let _ = p_advance(mut p)?
+        let expr: ExprId = parse_expr(mut p)?
+        let _ = p_expect(mut p, .Colon, "expected ':' after 'case' expression")?
+        return p.tu.push_stmt(.CaseLabel(.Case(expr)))
+    }
+    if k == .KwDefault {
+        let _ = p_advance(mut p)?
+        let _ = p_expect(mut p, .Colon, "expected ':' after 'default'")?
+        return p.tu.push_stmt(.CaseLabel(.Def))
+    }
+    if k == .KwWhile {
+        p_enter_depth(mut p)?
+        let _ = p_advance(mut p)?
+        let _ = p_expect(mut p, .LParen, "expected '(' after 'while'")?
+        let cond: Condition = parse_condition(mut p)?
+        let _ = p_expect(mut p, .RParen, "expected ')' after 'while' condition")?
+        let body: StmtId = parse_stmt(mut p)?
+        p_leave_depth(mut p)
+        return p.tu.push_stmt(.While { cond, body })
+    }
+    if k == .KwDo {
+        p_enter_depth(mut p)?
+        let _ = p_advance(mut p)?
+        let body: StmtId = parse_stmt(mut p)?
+        let _ = p_expect(mut p, .KwWhile, "expected 'while' after 'do' body")?
+        let _ = p_expect(mut p, .LParen, "expected '(' after 'while'")?
+        let cond: ExprId = parse_expr(mut p)?
+        let _ = p_expect(mut p, .RParen, "expected ')' after 'do-while' condition")?
+        let _ = p_expect(mut p, .Semi, "expected ';' after 'do-while'")?
+        p_leave_depth(mut p)
+        return p.tu.push_stmt(.DoWhile { body, cond })
+    }
+    if k == .KwFor {
+        p_enter_depth(mut p)?
+        let _ = p_advance(mut p)?
+        let _ = p_expect(mut p, .LParen, "expected '(' after 'for'")?
+        let init: ForInit = if p_eat(mut p, .Semi)? {
+            .Expression(.None)
+        } else if looks_like_declaration(p)? {
+            .Declaration(parse_declaration(mut p)?)
+        } else {
+            let e: ExprId = parse_expr(mut p)?
+            let _ = p_expect(mut p, .Semi, "expected ';' after 'for' initializer")?
+            .Expression(.Some(e))
+        }
+        let cond: Option<Condition> = if p.cur.kind != .Semi {
+            .Some(parse_condition(mut p)?)
+        } else {
+            .None
+        }
+        let _ = p_expect(mut p, .Semi, "expected ';' after 'for' condition")?
+        let post_expr: Option<ExprId> = if p.cur.kind != .RParen {
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        let _ = p_expect(mut p, .RParen, "expected ')' after 'for' clauses")?
+        let body: StmtId = parse_stmt(mut p)?
+        p_leave_depth(mut p)
+        let rest: ForRestId = p.tu.push_for_rest(ForRest { cond, post_expr })
+        return p.tu.push_stmt(.For { init, rest, body })
+    }
+    if looks_like_declaration(p)? {
+        let d: DeclId = parse_declaration(mut p)?
+        return p.tu.push_stmt(.Declaration(d))
+    }
+    let expr: ExprId = parse_expr(mut p)?
+    let _ = p_expect(mut p, .Semi, "expected ';' after expression statement")?
+    p.tu.push_stmt(.Expression(.Some(expr)))
+}

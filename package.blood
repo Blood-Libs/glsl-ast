@@ -1,0 +1,11 @@
+/// Pure Blood OpenGL Shading Language (GLSL 4.50 / 4.60) zero-allocation lexer,
+/// preprocessor directive parser, typed flat-arena AST, recursive-descent + Pratt
+/// parser, and canonical GLSL transpiler/formatter over `[u8]`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "glsl_ast"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

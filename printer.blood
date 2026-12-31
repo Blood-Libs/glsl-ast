@@ -1,0 +1,992 @@
+/// Canonical GLSL 4.50 / 4.60 AST printer / transpiler (`format_translation_unit`,
+/// `format_decl`, `format_stmt`, `format_expr`) emitting readable, properly parenthesized
+/// GLSL source guaranteed to round-trip through both `glsl_ast` and `glsl 7.0.0`.
+namespace glsl_ast
+
+// ---------------------------------------------------------------------------
+// Public Formatting Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Format a parsed `TranslationUnit` into canonical, readable GLSL 4.50 source code.
+pub fn format_translation_unit(tu: TranslationUnit) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tu.source.len() + 64u64)
+    let n: u64 = tu.external_decls.len()
+    let i: u64 = 0u64
+    while i < n {
+        write_external_decl(tu, tu.external_decls[i], mut out)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Format a single `Declaration` node into canonical GLSL source.
+pub fn format_decl(tu: TranslationUnit, id: DeclId) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_decl(tu, id, 0u32, true, mut out)
+    out.into_str_lossy()
+}
+
+/// Format a single `Stmt` node into canonical GLSL source.
+pub fn format_stmt(tu: TranslationUnit, id: StmtId) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_stmt(tu, id, 0u32, mut out)
+    out.into_str_lossy()
+}
+
+/// Format a single `Expr` node into canonical GLSL source.
+pub fn format_expr(tu: TranslationUnit, id: ExprId) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_expr(tu, id, mut out)
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Indentation & Primitive Helpers
+// ---------------------------------------------------------------------------
+
+priv fn write_indent(level: u32, mut out: std.bytes.Bytes) {
+    let n: u64 = level.to_u64() * 4u64
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(' ')
+        i += 1u64
+    }
+}
+
+@inline
+priv fn write_span(tu: TranslationUnit, sp: Span, mut out: std.bytes.Bytes) {
+    out.push_bytes(tu.slice(sp))
+}
+
+priv fn has_float_punct(s: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn write_f32_lit(v: f32, mut out: std.bytes.Bytes) {
+    let s: str = ""
+    s.push_f32_shortest(v)
+    let bs: [u8] = s
+    out.push_bytes(bs)
+    if !has_float_punct(bs) {
+        out.push_str(".0")
+    }
+}
+
+priv fn write_f64_lit(v: f64, mut out: std.bytes.Bytes) {
+    let s: str = ""
+    s.push_f64_shortest(v)
+    let bs: [u8] = s
+    out.push_bytes(bs)
+    if !has_float_punct(bs) {
+        out.push_str(".0")
+    }
+    out.push_str("lf")
+}
+
+// ---------------------------------------------------------------------------
+// Precedence Table (lower number = tighter binding, exact GLSL 4.50 order)
+// ---------------------------------------------------------------------------
+
+priv fn bin_prec(op: BinaryOp) -> u32 {
+    match op {
+        .Mult | .Div | .Mod => 4u32,
+        .Add | .Sub => 5u32,
+        .LShift | .RShift => 6u32,
+        .Lt | .Gt | .Lte | .Gte => 7u32,
+        .Equal | .NonEqual => 8u32,
+        .BitAnd => 9u32,
+        .BitXor => 10u32,
+        .BitOr => 11u32,
+        .And => 12u32,
+        .Xor => 13u32,
+        .Or => 14u32,
+    }
+}
+
+priv fn expr_prec(tu: TranslationUnit, id: ExprId) -> u32 {
+    match tu.expr(id) {
+        .Variable(_) | .IntConst(_) | .UIntConst(_) | .BoolConst(_)
+        | .FloatConst(_) | .DoubleConst(_) => 0u32,
+        .Bracket { .. } | .FunCall { .. } | .Dot { .. }
+        | .PostInc(_) | .PostDec(_) => 2u32,
+        .Unary { .. } => 3u32,
+        .Binary { op, .. } => bin_prec(op),
+        .Ternary { .. } => 15u32,
+        .Assignment { .. } => 16u32,
+        .Comma { .. } => 17u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+priv fn write_array_spec(tu: TranslationUnit, range: IdRange, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    let n: u64 = range.len.to_u64()
+    while i < n {
+        out.push_byte('[')
+        match tu.array_dims[range.start.to_u64() + i] {
+            .Unsized => (),
+            .ExplicitlySized(e) => write_cond_expr_arg(tu, e, mut out),
+        }
+        out.push_byte(']')
+        i += 1u64
+    }
+}
+
+priv fn write_cond_expr_arg(tu: TranslationUnit, id: ExprId, mut out: std.bytes.Bytes) {
+    if expr_prec(tu, id) > 15u32 {
+        out.push_byte('(')
+        write_expr(tu, id, mut out)
+        out.push_byte(')')
+    } else {
+        write_expr(tu, id, mut out)
+    }
+}
+
+priv fn write_non_comma_expr(tu: TranslationUnit, id: ExprId, mut out: std.bytes.Bytes) {
+    if expr_prec(tu, id) > 16u32 {
+        out.push_byte('(')
+        write_expr(tu, id, mut out)
+        out.push_byte(')')
+    } else {
+        write_expr(tu, id, mut out)
+    }
+}
+
+priv fn write_expr(tu: TranslationUnit, id: ExprId, mut out: std.bytes.Bytes) {
+    match tu.expr(id) {
+        .Variable(sp) => write_span(tu, sp, mut out),
+        .IntConst(v) => out.push_i64(v.to_i64()),
+        .UIntConst(v) => {
+            out.push_u64(v.to_u64())
+            out.push_byte('u')
+        },
+        .BoolConst(b) => out.push_str(if b { "true" } else { "false" }),
+        .FloatConst(v) => write_f32_lit(v, mut out),
+        .DoubleConst(v) => write_f64_lit(v, mut out),
+        .Unary { op, expr } => {
+            out.push_str(op.as_str())
+            let ep: u32 = expr_prec(tu, expr)
+            let need_paren: bool = ep > 3u32
+            if !need_paren {
+                match tu.expr(expr) {
+                    .Unary { op: eop, .. } => {
+                        // Prevent adjacent +/+ / +/++ / -/- / -/-- from merging tokens
+                        if (op == .Add && (eop == .Add || eop == .Inc))
+                            || (op == .Minus && (eop == .Minus || eop == .Dec))
+                        {
+                            need_paren = true
+                        }
+                    },
+                    .IntConst(v) => {
+                        if op == .Minus && v < 0i32 {
+                            need_paren = true
+                        }
+                    },
+                    .FloatConst(v) => {
+                        if op == .Minus && (std.f32.to_bits(v) & 0x8000_0000u32) != 0u32 {
+                            need_paren = true
+                        }
+                    },
+                    .DoubleConst(v) => {
+                        if op == .Minus && (std.f64.to_bits(v) & (1u64 << 63u64)) != 0u64 {
+                            need_paren = true
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if need_paren {
+                out.push_byte('(')
+                write_expr(tu, expr, mut out)
+                out.push_byte(')')
+            } else {
+                write_expr(tu, expr, mut out)
+            }
+        },
+        .Binary { op, lhs, rhs } => {
+            let p: u32 = bin_prec(op)
+            if expr_prec(tu, lhs) <= p {
+                write_expr(tu, lhs, mut out)
+            } else {
+                out.push_byte('(')
+                write_expr(tu, lhs, mut out)
+                out.push_byte(')')
+            }
+            out.push_byte(' ')
+            out.push_str(op.as_str())
+            out.push_byte(' ')
+            if expr_prec(tu, rhs) < p {
+                write_expr(tu, rhs, mut out)
+            } else {
+                out.push_byte('(')
+                write_expr(tu, rhs, mut out)
+                out.push_byte(')')
+            }
+        },
+        .Ternary { cond, then_expr, else_expr } => {
+            if expr_prec(tu, cond) < 15u32 {
+                write_expr(tu, cond, mut out)
+            } else {
+                out.push_byte('(')
+                write_expr(tu, cond, mut out)
+                out.push_byte(')')
+            }
+            out.push_str(" ? ")
+            write_expr(tu, then_expr, mut out)
+            out.push_str(" : ")
+            if expr_prec(tu, else_expr) <= 16u32 {
+                write_expr(tu, else_expr, mut out)
+            } else {
+                out.push_byte('(')
+                write_expr(tu, else_expr, mut out)
+                out.push_byte(')')
+            }
+        },
+        .Assignment { lhs, op, rhs } => {
+            if expr_prec(tu, lhs) < 16u32 {
+                write_expr(tu, lhs, mut out)
+            } else {
+                out.push_byte('(')
+                write_expr(tu, lhs, mut out)
+                out.push_byte(')')
+            }
+            out.push_byte(' ')
+            out.push_str(op.as_str())
+            out.push_byte(' ')
+            if expr_prec(tu, rhs) <= 16u32 {
+                write_expr(tu, rhs, mut out)
+            } else {
+                out.push_byte('(')
+                write_expr(tu, rhs, mut out)
+                out.push_byte(')')
+            }
+        },
+        .Bracket { expr, array_spec } => {
+            if expr_prec(tu, expr) <= 2u32 {
+                write_expr(tu, expr, mut out)
+            } else {
+                out.push_byte('(')
+                write_expr(tu, expr, mut out)
+                out.push_byte(')')
+            }
+            write_array_spec(tu, array_spec, mut out)
+        },
+        .FunCall { fun, args } => {
+            match fun {
+                .Identifier(sp) => write_span(tu, sp, mut out),
+                .Expr(e) => {
+                    if expr_prec(tu, e) <= 2u32 {
+                        write_expr(tu, e, mut out)
+                    } else {
+                        out.push_byte('(')
+                        write_expr(tu, e, mut out)
+                        out.push_byte(')')
+                    }
+                },
+            }
+            out.push_byte('(')
+            let i: u64 = 0u64
+            let n: u64 = args.len.to_u64()
+            while i < n {
+                if i > 0u64 {
+                    out.push_str(", ")
+                }
+                write_non_comma_expr(tu, tu.expr_lists[args.start.to_u64() + i], mut out)
+                i += 1u64
+            }
+            out.push_byte(')')
+        },
+        .Dot { expr, field } => {
+            if expr_prec(tu, expr) <= 2u32 {
+                write_expr(tu, expr, mut out)
+            } else {
+                out.push_byte('(')
+                write_expr(tu, expr, mut out)
+                out.push_byte(')')
+            }
+            out.push_byte('.')
+            write_span(tu, field, mut out)
+        },
+        .PostInc(e) => {
+            if expr_prec(tu, e) < 2u32 {
+                write_expr(tu, e, mut out)
+            } else {
+                out.push_byte('(')
+                write_expr(tu, e, mut out)
+                out.push_byte(')')
+            }
+            out.push_str("++")
+        },
+        .PostDec(e) => {
+            if expr_prec(tu, e) < 2u32 {
+                write_expr(tu, e, mut out)
+            } else {
+                out.push_byte('(')
+                write_expr(tu, e, mut out)
+                out.push_byte(')')
+            }
+            out.push_str("--")
+        },
+        .Comma { lhs, rhs } => {
+            if expr_prec(tu, lhs) < 17u32 {
+                write_expr(tu, lhs, mut out)
+            } else {
+                out.push_byte('(')
+                write_expr(tu, lhs, mut out)
+                out.push_byte(')')
+            }
+            out.push_str(", ")
+            write_expr(tu, rhs, mut out)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Qualifiers, Types, Structs & Declarations
+// ---------------------------------------------------------------------------
+
+priv fn write_precision(q: PrecisionQualifier, mut out: std.bytes.Bytes) {
+    match q {
+        .High => out.push_str("highp"),
+        .Medium => out.push_str("mediump"),
+        .Low => out.push_str("lowp"),
+    }
+}
+
+priv fn write_interpolation(q: InterpolationQualifier, mut out: std.bytes.Bytes) {
+    match q {
+        .Smooth => out.push_str("smooth"),
+        .Flat => out.push_str("flat"),
+        .NoPerspective => out.push_str("noperspective"),
+    }
+}
+
+priv fn write_storage(tu: TranslationUnit, q: StorageQualifier, mut out: std.bytes.Bytes) {
+    match q {
+        .Const => out.push_str("const"),
+        .InOut => out.push_str("inout"),
+        .In => out.push_str("in"),
+        .Out => out.push_str("out"),
+        .Centroid => out.push_str("centroid"),
+        .Patch => out.push_str("patch"),
+        .Sample => out.push_str("sample"),
+        .Uniform => out.push_str("uniform"),
+        .Attribute => out.push_str("attribute"),
+        .Varying => out.push_str("varying"),
+        .Buffer => out.push_str("buffer"),
+        .Shared => out.push_str("shared"),
+        .Coherent => out.push_str("coherent"),
+        .Volatile => out.push_str("volatile"),
+        .Restrict => out.push_str("restrict"),
+        .ReadOnly => out.push_str("readonly"),
+        .WriteOnly => out.push_str("writeonly"),
+        .Subroutine(types) => {
+            out.push_str("subroutine")
+            if !types.is_empty() {
+                out.push_byte('(')
+                let i: u64 = 0u64
+                while i < types.len.to_u64() {
+                    if i > 0u64 {
+                        out.push_str(", ")
+                    }
+                    write_span(tu, tu.ident_lists[types.start.to_u64() + i], mut out)
+                    i += 1u64
+                }
+                out.push_byte(')')
+            }
+        },
+    }
+}
+
+priv fn write_layout(tu: TranslationUnit, range: IdRange, mut out: std.bytes.Bytes) {
+    out.push_str("layout(")
+    let i: u64 = 0u64
+    let n: u64 = range.len.to_u64()
+    while i < n {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        match tu.layout_specs[range.start.to_u64() + i] {
+            .Shared => out.push_str("shared"),
+            .Identifier { name, expr } => {
+                write_span(tu, name, mut out)
+                if expr is .Some(e) {
+                    out.push_str(" = ")
+                    write_cond_expr_arg(tu, e, mut out)
+                }
+            },
+        }
+        i += 1u64
+    }
+    out.push_byte(')')
+}
+
+priv fn write_qualifiers(tu: TranslationUnit, range: IdRange, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    let n: u64 = range.len.to_u64()
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(' ')
+        }
+        match tu.qual_specs[range.start.to_u64() + i] {
+            .Storage(sq) => write_storage(tu, sq, mut out),
+            .Layout(lr) => write_layout(tu, lr, mut out),
+            .Precision(pq) => write_precision(pq, mut out),
+            .Interpolation(iq) => write_interpolation(iq, mut out),
+            .Invariant => out.push_str("invariant"),
+            .Precise => out.push_str("precise"),
+        }
+        i += 1u64
+    }
+}
+
+priv fn write_arrayed_ident(tu: TranslationUnit, ai: ArrayedIdent, mut out: std.bytes.Bytes) {
+    write_span(tu, ai.ident, mut out)
+    if ai.array_spec is .Some(arr) {
+        write_array_spec(tu, arr, mut out)
+    }
+}
+
+priv fn write_struct_field(tu: TranslationUnit, f: StructField, indent: u32, mut out: std.bytes.Bytes) {
+    write_indent(indent, mut out)
+    if f.qualifier is .Some(q) {
+        write_qualifiers(tu, q, mut out)
+        out.push_byte(' ')
+    }
+    write_type_spec(tu, f.ty, indent, mut out)
+    out.push_byte(' ')
+    let i: u64 = 0u64
+    let n: u64 = f.idents.len.to_u64()
+    while i < n {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        write_arrayed_ident(tu, tu.arrayed_idents[f.idents.start.to_u64() + i], mut out)
+        i += 1u64
+    }
+    out.push_str(";\n")
+}
+
+priv fn write_struct_spec(tu: TranslationUnit, sid: StructId, indent: u32, mut out: std.bytes.Bytes) {
+    let ss: StructSpec = tu.struct_spec(sid)
+    out.push_str("struct")
+    if ss.name is .Some(sp) {
+        out.push_byte(' ')
+        write_span(tu, sp, mut out)
+    }
+    out.push_str(" {\n")
+    let i: u64 = 0u64
+    let n: u64 = ss.fields.len.to_u64()
+    while i < n {
+        write_struct_field(tu, tu.struct_fields[ss.fields.start.to_u64() + i], indent + 1u32, mut out)
+        i += 1u64
+    }
+    write_indent(indent, mut out)
+    out.push_byte('}')
+}
+
+priv fn write_type_spec(tu: TranslationUnit, id: TypeSpecId, indent: u32, mut out: std.bytes.Bytes) {
+    let ts: TypeSpec = tu.type_spec(id)
+    match ts.ty {
+        .Builtin(bt) => out.push_str(bt.as_str()),
+        .Struct(sid) => write_struct_spec(tu, sid, indent, mut out),
+        .TypeName(sp) => write_span(tu, sp, mut out),
+    }
+    if ts.array_spec is .Some(arr) {
+        write_array_spec(tu, arr, mut out)
+    }
+}
+
+priv fn write_fst(tu: TranslationUnit, fst: FullySpecifiedType, indent: u32, mut out: std.bytes.Bytes) {
+    if fst.qualifier is .Some(q) {
+        write_qualifiers(tu, q, mut out)
+        out.push_byte(' ')
+    }
+    write_type_spec(tu, fst.ty, indent, mut out)
+}
+
+priv fn write_initializer(tu: TranslationUnit, id: InitId, mut out: std.bytes.Bytes) {
+    match tu.init(id) {
+        .Simple(e) => write_non_comma_expr(tu, e, mut out),
+        .List(range) => {
+            out.push_str("{ ")
+            let i: u64 = 0u64
+            let n: u64 = range.len.to_u64()
+            while i < n {
+                if i > 0u64 {
+                    out.push_str(", ")
+                }
+                write_initializer(tu, tu.init_lists[range.start.to_u64() + i], mut out)
+                i += 1u64
+            }
+            out.push_str(" }")
+        },
+    }
+}
+
+priv fn write_func_proto(tu: TranslationUnit, id: FuncProtoId, indent: u32, mut out: std.bytes.Bytes) {
+    let fp: FuncProto = tu.func_proto(id)
+    write_fst(tu, fp.ty, indent, mut out)
+    out.push_byte(' ')
+    write_span(tu, fp.name, mut out)
+    out.push_byte('(')
+    let i: u64 = 0u64
+    let n: u64 = fp.params.len.to_u64()
+    while i < n {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        match tu.func_params[fp.params.start.to_u64() + i] {
+            .Named { qualifier, ty, ident } => {
+                if qualifier is .Some(q) {
+                    write_qualifiers(tu, q, mut out)
+                    out.push_byte(' ')
+                }
+                write_type_spec(tu, ty, indent, mut out)
+                out.push_byte(' ')
+                write_arrayed_ident(tu, ident, mut out)
+            },
+            .Unnamed { qualifier, ty } => {
+                if qualifier is .Some(q) {
+                    write_qualifiers(tu, q, mut out)
+                    out.push_byte(' ')
+                }
+                write_type_spec(tu, ty, indent, mut out)
+            },
+        }
+        i += 1u64
+    }
+    out.push_byte(')')
+}
+
+priv fn write_decl(tu: TranslationUnit, id: DeclId, indent: u32, newline: bool, mut out: std.bytes.Bytes) {
+    if newline {
+        write_indent(indent, mut out)
+    }
+    match tu.decl(id) {
+        .FunctionPrototype(fp) => {
+            write_func_proto(tu, fp, indent, mut out)
+            out.push_byte(';')
+        },
+        .InitDeclaratorList(idl_id) => {
+            let idl: InitDeclList = tu.init_decl_list(idl_id)
+            write_fst(tu, idl.head.ty, indent, mut out)
+            if idl.head.name is .Some(sp) {
+                out.push_byte(' ')
+                write_span(tu, sp, mut out)
+            }
+            if idl.head.array_spec is .Some(arr) {
+                write_array_spec(tu, arr, mut out)
+            }
+            if idl.head.init is .Some(ini) {
+                out.push_str(" = ")
+                write_initializer(tu, ini, mut out)
+            }
+            let i: u64 = 0u64
+            let n: u64 = idl.tail.len.to_u64()
+            while i < n {
+                out.push_str(", ")
+                let sd: SingleDeclNoType = tu.single_decls_no_type[idl.tail.start.to_u64() + i]
+                write_arrayed_ident(tu, sd.ident, mut out)
+                if sd.init is .Some(ini) {
+                    out.push_str(" = ")
+                    write_initializer(tu, ini, mut out)
+                }
+                i += 1u64
+            }
+            out.push_byte(';')
+        },
+        .Precision { qual, ty } => {
+            out.push_str("precision ")
+            write_precision(qual, mut out)
+            out.push_byte(' ')
+            write_type_spec(tu, ty, indent, mut out)
+            out.push_byte(';')
+        },
+        .Block(bid) => {
+            let b: Block = tu.block(bid)
+            write_qualifiers(tu, b.qualifier, mut out)
+            out.push_byte(' ')
+            write_span(tu, b.name, mut out)
+            out.push_str(" {\n")
+            let i: u64 = 0u64
+            let n: u64 = b.fields.len.to_u64()
+            while i < n {
+                write_struct_field(tu, tu.struct_fields[b.fields.start.to_u64() + i], indent + 1u32, mut out)
+                i += 1u64
+            }
+            write_indent(indent, mut out)
+            out.push_byte('}')
+            if b.ident is .Some(ai) {
+                out.push_byte(' ')
+                write_arrayed_ident(tu, ai, mut out)
+            }
+            out.push_byte(';')
+        },
+        .Global { qualifier, idents } => {
+            write_qualifiers(tu, qualifier, mut out)
+            let i: u64 = 0u64
+            let n: u64 = idents.len.to_u64()
+            while i < n {
+                out.push_str(", ")
+                write_span(tu, tu.ident_lists[idents.start.to_u64() + i], mut out)
+                i += 1u64
+            }
+            out.push_byte(';')
+        },
+    }
+    if newline {
+        out.push_byte('\n')
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statements & External Declarations
+// ---------------------------------------------------------------------------
+
+priv fn write_condition(tu: TranslationUnit, c: Condition, mut out: std.bytes.Bytes) {
+    match c {
+        .Expr(e) => write_expr(tu, e, mut out),
+        .Assignment { ty, ident, init } => {
+            write_fst(tu, ty, 0u32, mut out)
+            out.push_byte(' ')
+            write_span(tu, ident, mut out)
+            out.push_str(" = ")
+            write_initializer(tu, init, mut out)
+        },
+    }
+}
+
+priv fn write_compound_inline(tu: TranslationUnit, range: IdRange, indent: u32, mut out: std.bytes.Bytes) {
+    out.push_str("{\n")
+    let i: u64 = 0u64
+    let n: u64 = range.len.to_u64()
+    while i < n {
+        write_stmt(tu, tu.stmt_lists[range.start.to_u64() + i], indent + 1u32, mut out)
+        i += 1u64
+    }
+    write_indent(indent, mut out)
+    out.push_byte('}')
+}
+
+priv fn write_stmt(tu: TranslationUnit, id: StmtId, indent: u32, mut out: std.bytes.Bytes) {
+    match tu.stmt(id) {
+        .Compound(range) => {
+            write_indent(indent, mut out)
+            write_compound_inline(tu, range, indent, mut out)
+            out.push_byte('\n')
+        },
+        .Declaration(d) => write_decl(tu, d, indent, true, mut out),
+        .Expression(opt_e) => {
+            write_indent(indent, mut out)
+            if opt_e is .Some(e) {
+                write_expr(tu, e, mut out)
+            }
+            out.push_str(";\n")
+        },
+        .Selection { cond, then_stmt, else_stmt } => {
+            write_indent(indent, mut out)
+            out.push_str("if (")
+            write_expr(tu, cond, mut out)
+            out.push_str(") ")
+            if tu.stmt(then_stmt) is .Compound(body) {
+                write_compound_inline(tu, body, indent, mut out)
+                if else_stmt is .Some(es) {
+                    out.push_str(" else ")
+                    write_else_branch(tu, es, indent, mut out)
+                } else {
+                    out.push_byte('\n')
+                }
+            } else if else_stmt is .Some(es) && tu.stmt(then_stmt) is .Selection { else_stmt: .None, .. } {
+                // Prevent dangling-else reattachment on round-trip
+                out.push_str("{\n")
+                write_stmt(tu, then_stmt, indent + 1u32, mut out)
+                write_indent(indent, mut out)
+                out.push_str("} else ")
+                write_else_branch(tu, es, indent, mut out)
+            } else {
+                out.push_byte('\n')
+                write_stmt(tu, then_stmt, indent + 1u32, mut out)
+                if else_stmt is .Some(es) {
+                    write_indent(indent, mut out)
+                    out.push_str("else ")
+                    write_else_branch(tu, es, indent, mut out)
+                }
+            }
+        },
+        .Switch { head, body } => {
+            write_indent(indent, mut out)
+            out.push_str("switch (")
+            write_expr(tu, head, mut out)
+            out.push_str(") {\n")
+            let i: u64 = 0u64
+            let n: u64 = body.len.to_u64()
+            while i < n {
+                write_stmt(tu, tu.stmt_lists[body.start.to_u64() + i], indent + 1u32, mut out)
+                i += 1u64
+            }
+            write_indent(indent, mut out)
+            out.push_str("}\n")
+        },
+        .CaseLabel(cl) => {
+            write_indent(indent, mut out)
+            match cl {
+                .Case(e) => {
+                    out.push_str("case ")
+                    write_expr(tu, e, mut out)
+                    out.push_str(":\n")
+                },
+                .Def => out.push_str("default:\n"),
+            }
+        },
+        .While { cond, body } => {
+            write_indent(indent, mut out)
+            out.push_str("while (")
+            write_condition(tu, cond, mut out)
+            out.push_str(") ")
+            if tu.stmt(body) is .Compound(br) {
+                write_compound_inline(tu, br, indent, mut out)
+                out.push_byte('\n')
+            } else {
+                out.push_byte('\n')
+                write_stmt(tu, body, indent + 1u32, mut out)
+            }
+        },
+        .DoWhile { body, cond } => {
+            write_indent(indent, mut out)
+            out.push_str("do ")
+            if tu.stmt(body) is .Compound(br) {
+                write_compound_inline(tu, br, indent, mut out)
+                out.push_str(" while (")
+            } else {
+                out.push_byte('\n')
+                write_stmt(tu, body, indent + 1u32, mut out)
+                write_indent(indent, mut out)
+                out.push_str("while (")
+            }
+            write_expr(tu, cond, mut out)
+            out.push_str(");\n")
+        },
+        .For { init, rest, body } => {
+            write_indent(indent, mut out)
+            out.push_str("for (")
+            match init {
+                .Expression(opt_e) => {
+                    if opt_e is .Some(e) {
+                        write_expr(tu, e, mut out)
+                    }
+                    out.push_byte(';')
+                },
+                .Declaration(d) => write_decl(tu, d, 0u32, false, mut out),
+            }
+            let fr: ForRest = tu.for_rest(rest)
+            if fr.cond is .Some(c) {
+                out.push_byte(' ')
+                write_condition(tu, c, mut out)
+            }
+            out.push_byte(';')
+            if fr.post_expr is .Some(pe) {
+                out.push_byte(' ')
+                write_expr(tu, pe, mut out)
+            }
+            out.push_str(") ")
+            if tu.stmt(body) is .Compound(br) {
+                write_compound_inline(tu, br, indent, mut out)
+                out.push_byte('\n')
+            } else {
+                out.push_byte('\n')
+                write_stmt(tu, body, indent + 1u32, mut out)
+            }
+        },
+        .Jump(js) => {
+            write_indent(indent, mut out)
+            match js {
+                .Continue => out.push_str("continue;\n"),
+                .Break => out.push_str("break;\n"),
+                .Discard => out.push_str("discard;\n"),
+                .Return(opt_e) => {
+                    out.push_str("return")
+                    if opt_e is .Some(e) {
+                        out.push_byte(' ')
+                        write_expr(tu, e, mut out)
+                    }
+                    out.push_str(";\n")
+                },
+            }
+        },
+    }
+}
+
+priv fn write_else_branch(tu: TranslationUnit, es: StmtId, indent: u32, mut out: std.bytes.Bytes) {
+    match tu.stmt(es) {
+        .Compound(br) => {
+            write_compound_inline(tu, br, indent, mut out)
+            out.push_byte('\n')
+        },
+        .Selection { .. } => {
+            // `else if (...)` without extra indent
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+            write_stmt(tu, es, indent, mut tmp)
+            let view: [u8] = tmp.view_of()
+            let skip: u64 = indent.to_u64() * 4u64
+            if skip <= view.len {
+                out.push_bytes(view[skip..view.len])
+            } else {
+                out.push_bytes(view)
+            }
+        },
+        _ => {
+            out.push_byte('\n')
+            write_stmt(tu, es, indent + 1u32, mut out)
+        },
+    }
+}
+
+priv fn write_preprocessor(tu: TranslationUnit, pp: Preprocessor, mut out: std.bytes.Bytes) {
+    match pp {
+        .Version { version, profile } => {
+            out.push_str("#version ")
+            out.push_u64(version.to_u64())
+            if profile is .Some(prof) {
+                match prof {
+                    .Core => out.push_str(" core"),
+                    .Compatibility => out.push_str(" compatibility"),
+                    .Es => out.push_str(" es"),
+                }
+            }
+            out.push_byte('\n')
+        },
+        .Extension { name, behavior } => {
+            out.push_str("#extension ")
+            match name {
+                .All => out.push_str("all"),
+                .Specific(sp) => write_span(tu, sp, mut out),
+            }
+            if behavior is .Some(beh) {
+                out.push_str(" : ")
+                match beh {
+                    .Require => out.push_str("require"),
+                    .Enable => out.push_str("enable"),
+                    .Warn => out.push_str("warn"),
+                    .Disable => out.push_str("disable"),
+                }
+            }
+            out.push_byte('\n')
+        },
+        .DefineObject { ident, value } => {
+            out.push_str("#define ")
+            write_span(tu, ident, mut out)
+            if !value.is_empty() {
+                out.push_byte(' ')
+                write_span(tu, value, mut out)
+            }
+            out.push_byte('\n')
+        },
+        .DefineFunc { ident, args, value } => {
+            out.push_str("#define ")
+            write_span(tu, ident, mut out)
+            out.push_byte('(')
+            let i: u64 = 0u64
+            while i < args.len.to_u64() {
+                if i > 0u64 {
+                    out.push_str(", ")
+                }
+                write_span(tu, tu.ident_lists[args.start.to_u64() + i], mut out)
+                i += 1u64
+            }
+            out.push_byte(')')
+            if !value.is_empty() {
+                out.push_byte(' ')
+                write_span(tu, value, mut out)
+            }
+            out.push_byte('\n')
+        },
+        .Undef(sp) => {
+            out.push_str("#undef ")
+            write_span(tu, sp, mut out)
+            out.push_byte('\n')
+        },
+        .If(sp) => {
+            out.push_str("#if ")
+            write_span(tu, sp, mut out)
+            out.push_byte('\n')
+        },
+        .ElIf(sp) => {
+            out.push_str("#elif ")
+            write_span(tu, sp, mut out)
+            out.push_byte('\n')
+        },
+        .IfDef(sp) => {
+            out.push_str("#ifdef ")
+            write_span(tu, sp, mut out)
+            out.push_byte('\n')
+        },
+        .IfNDef(sp) => {
+            out.push_str("#ifndef ")
+            write_span(tu, sp, mut out)
+            out.push_byte('\n')
+        },
+        .Else => out.push_str("#else\n"),
+        .EndIf => out.push_str("#endif\n"),
+        .Include(path) => {
+            out.push_str("#include ")
+            match path {
+                .Absolute(sp) => {
+                    out.push_byte('<')
+                    write_span(tu, sp, mut out)
+                    out.push_byte('>')
+                },
+                .Relative(sp) => {
+                    out.push_byte('"')
+                    write_span(tu, sp, mut out)
+                    out.push_byte('"')
+                },
+            }
+            out.push_byte('\n')
+        },
+        .Line { line, source_string_number } => {
+            out.push_str("#line ")
+            out.push_u64(line.to_u64())
+            if source_string_number is .Some(sn) {
+                out.push_byte(' ')
+                out.push_u64(sn.to_u64())
+            }
+            out.push_byte('\n')
+        },
+        .Pragma(sp) => {
+            out.push_str("#pragma ")
+            write_span(tu, sp, mut out)
+            out.push_byte('\n')
+        },
+        .Error(sp) => {
+            out.push_str("#error ")
+            write_span(tu, sp, mut out)
+            out.push_byte('\n')
+        },
+    }
+}
+
+priv fn write_external_decl(tu: TranslationUnit, ed: ExternalDecl, mut out: std.bytes.Bytes) {
+    match ed {
+        .Preprocessor(pp) => write_preprocessor(tu, pp, mut out),
+        .Declaration(d) => write_decl(tu, d, 0u32, true, mut out),
+        .FunctionDefinition(fd_id) => {
+            let fd: FuncDef = tu.func_def(fd_id)
+            write_func_proto(tu, fd.prototype, 0u32, mut out)
+            out.push_byte(' ')
+            write_compound_inline(tu, fd.body, 0u32, mut out)
+            out.push_byte('\n')
+        },
+    }
+}

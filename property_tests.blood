@@ -1,0 +1,204 @@
+/// Seeded `std.Tape` property and fuzz tests proving zero-trap safety and
+/// parse -> format -> re-parse idempotence for GLSL 4.50 / 4.60.
+namespace glsl_ast
+
+priv fn gen_glsl_expr(mut t: std.Tape, depth: u32) -> str {
+    if depth == 0u32 {
+        let pick: u64 = t.pick(8u64)
+        if pick == 0u64 { return "x" }
+        if pick == 1u64 { return "y" }
+        if pick == 2u64 { return "0" }
+        if pick == 3u64 { return "42u" }
+        if pick == 4u64 { return "1.5" }
+        if pick == 5u64 { return ".25f" }
+        if pick == 6u64 { return "2.0lf" }
+        return "true"
+    }
+    let kind: u64 = t.pick(9u64)
+    if kind == 0u64 {
+        let a: str = gen_glsl_expr(mut t, depth - 1u32)
+        let b: str = gen_glsl_expr(mut t, depth - 1u32)
+        let op_i: u64 = t.pick(12u64)
+        let op: str = if op_i == 0u64 { "+" }
+            else if op_i == 1u64 { "-" }
+            else if op_i == 2u64 { "*" }
+            else if op_i == 3u64 { "/" }
+            else if op_i == 4u64 { "<<" }
+            else if op_i == 5u64 { "<=" }
+            else if op_i == 6u64 { "==" }
+            else if op_i == 7u64 { "&" }
+            else if op_i == 8u64 { "^" }
+            else if op_i == 9u64 { "|" }
+            else if op_i == 10u64 { "&&" }
+            else { "||" }
+        return "($a $op $b)"
+    }
+    if kind == 1u64 {
+        let a: str = gen_glsl_expr(mut t, depth - 1u32)
+        let b: str = gen_glsl_expr(mut t, depth - 1u32)
+        let c: str = gen_glsl_expr(mut t, depth - 1u32)
+        return "($a ? $b : $c)"
+    }
+    if kind == 2u64 {
+        let a: str = gen_glsl_expr(mut t, depth - 1u32)
+        let b: str = gen_glsl_expr(mut t, depth - 1u32)
+        return "vec2($a, $b)"
+    }
+    if kind == 3u64 {
+        let a: str = gen_glsl_expr(mut t, depth - 1u32)
+        return "($a).xy"
+    }
+    if kind == 4u64 {
+        let a: str = gen_glsl_expr(mut t, depth - 1u32)
+        let b: str = gen_glsl_expr(mut t, depth - 1u32)
+        return "arr[$a][$b]"
+    }
+    if kind == 5u64 {
+        let a: str = gen_glsl_expr(mut t, depth - 1u32)
+        let u_i: u64 = t.pick(4u64)
+        let uop: str = if u_i == 0u64 { "-" }
+            else if u_i == 1u64 { "+" }
+            else if u_i == 2u64 { "!" }
+            else { "~" }
+        return "$uop($a)"
+    }
+    if kind == 6u64 {
+        let b: str = gen_glsl_expr(mut t, depth - 1u32)
+        return "(v += $b)"
+    }
+    if kind == 7u64 {
+        let a: str = gen_glsl_expr(mut t, depth - 1u32)
+        let b: str = gen_glsl_expr(mut t, depth - 1u32)
+        return "($a, $b)"
+    }
+    let a: str = gen_glsl_expr(mut t, depth - 1u32)
+    "mix($a, 1.0, 0.5)"
+}
+
+test "prop_glsl_expr_roundtrip_idempotence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let src: str = gen_glsl_expr(mut t, 3u32)
+    let (tu1, e1) = parse_expr_str(src)?
+    let out1: str = format_expr(tu1, e1)
+    let (tu2, e2) = parse_expr_str(out1)?
+    let out2: str = format_expr(tu2, e2)
+    assert out1 == out2
+}
+
+test "prop_glsl_shader_roundtrip_idempotence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    buf.push_str("#version 450 core\n")
+    if t.pick(2u64) == 1u64 {
+        buf.push_str("#define SCALE 2.0\n")
+    }
+    buf.push_str("layout(std140, binding = 0) uniform UBO { vec4 p; mat4 m; } u;\n")
+    buf.push_str("void main() {\n")
+    let stmts: u64 = t.pick(4u64) + 1u64
+    let i: u64 = 0u64
+    while i < stmts {
+        let k: u64 = t.pick(4u64)
+        let e: str = gen_glsl_expr(mut t, 2u32)
+        if k == 0u64 {
+            buf.push_str("    float r")
+            buf.push_u64(i)
+            buf.push_str(" = ")
+            buf.push_str(e)
+            buf.push_str(";\n")
+        } else if k == 1u64 {
+            buf.push_str("    if (")
+            buf.push_str(e)
+            buf.push_str(") { x = 1.0; } else { x = 0.0; }\n")
+        } else if k == 2u64 {
+            buf.push_str("    for (int j = 0; j < 4; ++j) { y += ")
+            buf.push_str(e)
+            buf.push_str("; }\n")
+        } else {
+            buf.push_str("    x = ")
+            buf.push_str(e)
+            buf.push_str(";\n")
+        }
+        i += 1u64
+    }
+    buf.push_str("}\n")
+
+    let tu1: TranslationUnit = parse_translation_unit(buf.view_of())?
+    let out1: str = format_translation_unit(tu1)
+    let tu2: TranslationUnit = parse_translation_unit_str(out1)?
+    let out2: str = format_translation_unit(tu2)
+    assert out1 == out2
+}
+
+test "prop_arbitrary_glsl_tokens_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphabet: Vec<str> = [
+        "#version 450 core\n", "#define A 1\n", "#ifdef A\n", "#endif\n",
+        "layout(", "std140", "binding = 0", "in ", "out ", "uniform ", "buffer ",
+        "const ", "struct ", "void ", "float ", "vec3 ", "mat4 ", "int ", "uint ",
+        "if ", "else ", "for ", "while ", "do ", "switch ", "case ", "default:",
+        "return ", "break;", "continue;", "discard;", "precision highp float;",
+        "x", "y", "main", "0", "1u", "1.5", ".5f", "1.0lf", "0x1F",
+        "(", ")", "{", "}", "[", "]", ";", ",", ".", ":", "?",
+        "=", "+=", "==", "&&", "||", "^^", "++", "--", "<<", "+", "-", "*", " ", "\n",
+    ]
+    let len: u64 = t.pick(28u64) + 1u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * 6u64)
+    let i: u64 = 0u64
+    while i < len {
+        let idx: u64 = t.pick(alphabet.len())
+        buf.push_str(alphabet[idx])
+        i += 1u64
+    }
+    let raw: [u8] = buf.view_of()
+
+    // Lexer never traps
+    let _ = try tokenize(raw)
+
+    // Parser never traps; any accepted shader must round-trip cleanly
+    let res: Result<TranslationUnit, ParseError> = try parse_translation_unit(raw)
+    match res {
+        .Ok(tu1) => {
+            let out1: str = format_translation_unit(tu1)
+            let tu2: TranslationUnit = parse_translation_unit_str(out1)?
+            let out2: str = format_translation_unit(tu2)
+            assert out1 == out2
+        },
+        .Err(err) => {
+            assert err.span.start <= err.span.end
+            assert err.span.end.to_u64() <= raw.len
+        },
+    }
+}
+
+test "prop_arbitrary_bytes_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(64u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        buf.push_byte(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let raw: [u8] = buf.view_of()
+    match try tokenize(raw) {
+        .Ok(toks) => {
+            let j: u64 = 0u64
+            while j < toks.len() {
+                assert toks[j].start <= toks[j].end
+                assert toks[j].end.to_u64() <= raw.len
+                j += 1u64
+            }
+        },
+        .Err(err) => {
+            assert err.span.start <= err.span.end
+            assert err.span.end.to_u64() <= raw.len
+        },
+    }
+    match try parse_translation_unit(raw) {
+        .Ok(tu) => assert !tu.external_decls.is_empty(),
+        .Err(err) => {
+            assert err.span.start <= err.span.end
+            assert err.span.end.to_u64() <= raw.len
+        },
+    }
+}

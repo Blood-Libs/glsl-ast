@@ -1,0 +1,242 @@
+/// Unit tests and `@budget(max_heap_allocs: 0)` proofs for `GlslTokenIter`.
+namespace glsl_ast
+
+priv const SAMPLE_PBR_SHADER: str = """
+#version 450 core
+#extension GL_ARB_separate_shader_objects : enable
+#define PI 3.14159265
+#define SATURATE(x) clamp((x), 0.0, 1.0)
+
+/* Multi-line
+   block comment with * stars * inside */
+layout(std140, binding = 0) uniform FrameData {
+    mat4 viewProj;
+    vec4 cameraPos;
+    uvec4 flags;
+} u_frame;
+
+layout(location = 0) in vec3 v_worldPos;
+layout(location = 1) in vec3 v_normal;
+layout(location = 2) in vec2 v_uv;
+layout(location = 0) out vec4 fragColor;
+
+uniform sampler2D u_albedoMap;
+uniform samplerCube u_envMap;
+
+// Compute GGX microfacet specular term
+float distGGX(vec3 N, vec3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float ndh = max(dot(N, H), 0.0);
+    float denom = (ndh * ndh * (a2 - 1.0) + 1.0);
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+void main() {
+    vec3 albedo = texture(u_albedoMap, v_uv).rgb;
+    uint mask = 0xFFu;
+    int oct = 0755;
+    double hi = 1.25lf;
+    float f1 = .5f;
+    float f2 = 2.;
+    if ((mask & 1u) != 0u && hi > 0.0lf) {
+        fragColor = vec4(albedo * (f1 + f2), 1.0);
+    } else {
+        discard;
+    }
+}
+"""
+
+/// Pure zero-allocation token sweep counting tokens and folding kinds/spans.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn lex_zero_alloc_sweep(src: [u8]) -> (u64, u64) fails { LexError } {
+    let it: GlslTokenIter = GlslTokenIter.new(src)
+    let count: u64 = 0u64
+    let hash: u64 = 0xcbf2_9ce4_8422_2325u64
+    loop {
+        let .Some(tok) = it.next()? else { break }
+        count += 1u64
+        hash = (hash ^ tok.start.to_u64() ^ (tok.end.to_u64() << 17u64)) * 0x0100_0000_01b3u64
+    }
+    (count, hash)
+}
+
+test "lexer_zero_alloc_budget_full_pbr_shader" {
+    let (count, h) = lex_zero_alloc_sweep(SAMPLE_PBR_SHADER)?
+    assert count > 100u64
+    assert h != 0u64
+}
+
+test "lexer_zero_alloc_budget_compute_shader" {
+    let src: str = """
+#version 450 core
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer InBuf { float data[]; } in_b;
+layout(std430, binding = 1) writeonly coherent restrict buffer OutBuf { float data[]; } out_b;
+shared float tile[16][16];
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint bit = (idx << 2u) | (idx >> 1u);
+    bit <<= 1u;
+    bit >>= 1u;
+    out_b.data[idx] = in_b.data[idx] * float(bit);
+}
+"""
+    let (count, _) = lex_zero_alloc_sweep(src)?
+    assert count > 70u64
+}
+
+test "lexer_all_operators_and_punctuation" {
+    let src: str = "<<= >>= == != <= >= && || ^^ ++ -- << >> += -= *= /= %= &= ^= |= ( ) { } [ ] ; , . : ? = + - * / % ~ ! & | ^ < >"
+    let toks: Vec<Token> = tokenize(src)?
+    assert toks.len() == 45u64
+    assert toks[0].kind == .LShiftEq
+    assert toks[1].kind == .RShiftEq
+    assert toks[2].kind == .EqEq
+    assert toks[3].kind == .BangEq
+    assert toks[4].kind == .LtEq
+    assert toks[5].kind == .GtEq
+    assert toks[6].kind == .AmpAmp
+    assert toks[7].kind == .PipePipe
+    assert toks[8].kind == .CaretCaret
+    assert toks[9].kind == .PlusPlus
+    assert toks[10].kind == .MinusMinus
+    assert toks[11].kind == .LShift
+    assert toks[12].kind == .RShift
+    assert toks[13].kind == .PlusEq
+    assert toks[14].kind == .MinusEq
+    assert toks[15].kind == .StarEq
+    assert toks[16].kind == .SlashEq
+    assert toks[17].kind == .PercentEq
+    assert toks[18].kind == .AmpEq
+    assert toks[19].kind == .CaretEq
+    assert toks[20].kind == .PipeEq
+    assert toks[21].kind == .LParen
+    assert toks[44].kind == .Gt
+}
+
+test "lexer_numeric_literals_and_suffixes" {
+    let src: str = "0 42 077 0x1aF 0X20 0u 42U 077u 0xFFU 1.0 1. .5 1e-3 1.e+4 .25E2 1.0f 2.5F 1.0lf 3.5LF 1e-9lf"
+    let toks: Vec<Token> = tokenize(src)?
+    assert toks.len() == 20u64
+    assert toks[0].kind == .IntLit
+    assert toks[1].kind == .IntLit
+    assert toks[2].kind == .IntLit
+    assert toks[3].kind == .IntLit
+    assert toks[4].kind == .IntLit
+    assert toks[5].kind == .UIntLit
+    assert toks[6].kind == .UIntLit
+    assert toks[7].kind == .UIntLit
+    assert toks[8].kind == .UIntLit
+    assert toks[9].kind == .FloatLit
+    assert toks[10].kind == .FloatLit
+    assert toks[11].kind == .FloatLit
+    assert toks[12].kind == .FloatLit
+    assert toks[13].kind == .FloatLit
+    assert toks[14].kind == .FloatLit
+    assert toks[15].kind == .FloatLit
+    assert toks[16].kind == .FloatLit
+    assert toks[17].kind == .DoubleLit
+    assert toks[18].kind == .DoubleLit
+    assert toks[19].kind == .DoubleLit
+}
+
+test "lexer_keywords_qualifiers_and_builtin_types" {
+    let src: str = """
+        void bool int uint float double
+        vec2 vec3 vec4 dvec2 dvec3 dvec4 bvec2 bvec3 bvec4 ivec2 ivec3 ivec4 uvec2 uvec3 uvec4
+        mat2 mat3 mat4 mat2x2 mat2x3 mat2x4 mat3x2 mat3x3 mat3x4 mat4x2 mat4x3 mat4x4
+        dmat2 dmat3 dmat4 dmat2x2 dmat2x3 dmat2x4 dmat3x2 dmat3x3 dmat3x4 dmat4x2 dmat4x3 dmat4x4
+        sampler1D image1D sampler2D image2D sampler3D image3D samplerCube imageCube
+        sampler2DRect image2DRect sampler1DArray image1DArray sampler2DArray image2DArray
+        samplerBuffer imageBuffer sampler2DMS image2DMS sampler2DMSArray image2DMSArray
+        samplerCubeArray imageCubeArray sampler1DShadow sampler2DShadow sampler2DRectShadow
+        sampler1DArrayShadow sampler2DArrayShadow samplerCubeShadow samplerCubeArrayShadow
+        isampler2D iimage2D isampler2DMS iimageCubeArray
+        atomic_uint usampler2D uimage2D usamplerCubeArray uimage2DMSArray
+        layout in out inout uniform buffer shared const flat smooth noperspective
+        centroid sample patch highp mediump lowp precision invariant precise
+        coherent volatile restrict readonly writeonly attribute varying
+        if else for while do switch case default break continue return discard struct subroutine true false
+    """
+    let toks: Vec<Token> = tokenize(src)?
+    let i: u64 = 0u64
+    while i < toks.len() {
+        assert toks[i].kind != .Ident
+        i += 1u64
+    }
+    assert toks[0].kind == .TypeKw(.Void)
+    assert toks[24].kind == .TypeKw(.Mat2) // mat2x2 -> Mat2
+    assert toks[28].kind == .TypeKw(.Mat3) // mat3x3 -> Mat3
+    assert toks[32].kind == .TypeKw(.Mat4) // mat4x4 -> Mat4
+    assert toks[36].kind == .TypeKw(.DMat2) // dmat2x2 -> DMat2
+}
+
+test "lexer_all_14_preprocessor_directives_and_continuations" {
+    let src: str = """
+#version 450 core
+#extension GL_KHR_vulkan_glsl : require
+#define FOO \\
+    (1 + 2)
+#define ADD(a, b) ((a) + (b))
+#undef FOO
+#if 1
+#ifdef DEBUG
+#ifndef NDEBUG
+#elif 0
+#else
+#endif
+#include <common/math.glsl>
+#line 42 1
+#pragma optimize(on)
+#error unsupported platform
+"""
+    let toks: Vec<Token> = tokenize(src)?
+    assert toks.len() == 15u64
+    assert toks[0].kind == .PpVersion
+    assert toks[1].kind == .PpExtension
+    assert toks[2].kind == .PpDefine
+    assert toks[3].kind == .PpDefine
+    assert toks[4].kind == .PpUndef
+    assert toks[5].kind == .PpIf
+    assert toks[6].kind == .PpIfDef
+    assert toks[7].kind == .PpIfNDef
+    assert toks[8].kind == .PpElIf
+    assert toks[9].kind == .PpElse
+    assert toks[10].kind == .PpEndIf
+    assert toks[11].kind == .PpInclude
+    assert toks[12].kind == .PpLine
+    assert toks[13].kind == .PpPragma
+    assert toks[14].kind == .PpError
+}
+
+test "lexer_error_cases_zero_traps" {
+    // Unterminated block comment
+    let r1: Result<Vec<Token>, LexError> = try tokenize("int x; /* unclosed")
+    assert r1 is .Err(LexError { kind: .UnterminatedBlockComment, .. })
+
+    // Invalid octal digit
+    let r2: Result<Vec<Token>, LexError> = try tokenize("089")
+    assert r2 is .Err(LexError { kind: .InvalidNumber, .. })
+
+    // Empty hex literal
+    let r3: Result<Vec<Token>, LexError> = try tokenize("0x ")
+    assert r3 is .Err(LexError { kind: .InvalidNumber, .. })
+
+    // Missing exponent digits
+    let r4: Result<Vec<Token>, LexError> = try tokenize("1.0e+")
+    assert r4 is .Err(LexError { kind: .InvalidNumber, .. })
+
+    // Invalid float suffix
+    let r5: Result<Vec<Token>, LexError> = try tokenize("1.0foo")
+    assert r5 is .Err(LexError { kind: .InvalidNumber, .. })
+
+    // Unknown preprocessor directive
+    let r6: Result<Vec<Token>, LexError> = try tokenize("#bogus 123")
+    assert r6 is .Err(LexError { kind: .InvalidPreprocessor, .. })
+
+    // Unexpected character
+    let r7: Result<Vec<Token>, LexError> = try tokenize("int @x;")
+    assert r7 is .Err(LexError { kind: .UnexpectedChar, .. })
+}
