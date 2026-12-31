@@ -1,5 +1,9 @@
 # `glsl_ast` (`Blood-Libs/glsl-ast`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/glsl-ast@v0.1.0 --name glsl_ast` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) OpenGL Shading Language (**GLSL 4.50 / 4.60**) zero-allocation lexer,
 preprocessor directive parser, flat-arena typed AST, recursive-descent + 15-level Pratt parser, and
 canonical GLSL transpiler/formatter over `[u8]`.
@@ -62,6 +66,27 @@ blood lint
 blood test --engine vm
 blood test --engine native
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `glsl` 7.0.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`16105041698468073404`), ABBA interleaving, and `5×` liveness gates. Full harness and all 196 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 192-glsl-ast — Benchmark Workload (GLSL 4.50 / 4.60 Full AST Parsing Suite)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 8.938 ms/call | 105.407 ms/call | **Blood 11.79× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2128 KiB | 2716 KiB | -22% |
+| **Native ELF binary** (stripped release) | 294.6 KiB | 516.0 KiB | -43% |
+| **Release build time** (cold) | 2.5s | 7.2s | 2.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 8.235 ms/call | 126.012 ms/call | **Blood 15.30× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 171.8 KiB / **65.2 KiB** | 229.6 KiB / 86.8 KiB | -25% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 108.5 KiB / **51.1 KiB** | 190.6 KiB / 82.2 KiB | -38% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0` (0.98s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 11.79× faster natively** (`8.938 ms` vs `105.407 ms`) and **Blood is 15.30× faster in WASM32** (-38% `Oz` gz), with `0 unsafe`, `caps: []`, -43% native ELF, and -22% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
