@@ -1,8 +1,18 @@
 # `glsl_ast` (`Blood-Libs/glsl-ast`)
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/glsl-ast@v0.1.0 --name glsl_ast` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/glsl-ast/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/glsl-ast/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/glsl-ast@v0.1.0 --name glsl_ast`
+> **Docs & Benchmarks:** [blood-libs.github.io/glsl-ast/](https://blood-libs.github.io/glsl-ast/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Parsers, Queries & Languages
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 8.938 ms | 105.407 ms | **Blood 11.79× faster** |
+| WASM32 `Oz` gz | 51.1 KiB | 82.2 KiB | -38% |
+| Native ELF / RSS | 294.6 KiB / 2128 KiB | 516.0 KiB / 2716 KiB | -43% ELF |
+| LLVM Tests | 23/23 passed (0.98s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood (`v0.0.26`) OpenGL Shading Language (**GLSL 4.50 / 4.60**) zero-allocation lexer,
 preprocessor directive parser, flat-arena typed AST, recursive-descent + 15-level Pratt parser, and
